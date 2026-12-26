@@ -1,0 +1,91 @@
+<templateSet group="Lin">
+  <template name="fun" value="fun $NAME$($PARAMS$) -&gt; $RET$ {&#10;&#9;$END$&#10;}" description="Function declaration" toReformat="false" toShortenFQNames="false">
+    <variable name="NAME" expression="" defaultValue="&quot;DoWork&quot;" alwaysStopAt="true"/>
+    <variable name="PARAMS" expression="" defaultValue="" alwaysStopAt="true"/>
+    <variable name="RET" expression="" defaultValue="&quot;Unit&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="pfun" value="pub fun $NAME$($PARAMS$) -&gt; $RET$ {&#10;&#9;$END$&#10;}" description="Public function declaration" toReformat="false" toShortenFQNames="false">
+    <variable name="NAME" expression="" defaultValue="&quot;DoWork&quot;" alwaysStopAt="true"/>
+    <variable name="PARAMS" expression="" defaultValue="" alwaysStopAt="true"/>
+    <variable name="RET" expression="" defaultValue="&quot;Unit&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="test" value="@Test&#10;fun Test$NAME$(t: ^testing.Test) {&#10;&#9;$END$&#10;}" description="Lin test function" toReformat="false" toShortenFQNames="false">
+    <variable name="NAME" expression="" defaultValue="&quot;Behavior&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="bench" value="@Bench&#10;fun Bench$NAME$(b: ^testing.Bench) {&#10;&#9;b.Iter { =&gt;&#10;&#9;&#9;$END$&#10;&#9;}&#10;}" description="Lin benchmark function" toReformat="false" toShortenFQNames="false">
+    <variable name="NAME" expression="" defaultValue="&quot;Work&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="main" value="fun Main() {&#10;&#9;$END$&#10;}" description="Main entry function" toReformat="false" toShortenFQNames="false">
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="struct" value="struct $NAME$ {&#10;&#9;$END$&#10;}" description="Struct declaration" toReformat="false" toShortenFQNames="false">
+    <variable name="NAME" expression="" defaultValue="&quot;Item&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="enum" value="enum $NAME$ {&#10;&#9;$END$&#10;}" description="Enum declaration" toReformat="false" toShortenFQNames="false">
+    <variable name="NAME" expression="" defaultValue="&quot;Kind&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="trait" value="trait $NAME$ {&#10;&#9;$END$&#10;}" description="Trait declaration" toReformat="false" toShortenFQNames="false">
+    <variable name="NAME" expression="" defaultValue="&quot;Reader&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="def" value="def $TYPE$ {&#10;&#9;$END$&#10;}" description="Inherent def block" toReformat="false" toShortenFQNames="false">
+    <variable name="TYPE" expression="" defaultValue="&quot;Item&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="deftr" value="def $TYPE$: $TRAIT$ {&#10;&#9;$END$&#10;}" description="Trait implementation block" toReformat="false" toShortenFQNames="false">
+    <variable name="TYPE" expression="" defaultValue="&quot;Item&quot;" alwaysStopAt="true"/>
+    <variable name="TRAIT" expression="" defaultValue="&quot;ToString&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="match" value="match $EXPR$ {&#10;&#9;$PAT$ =&gt; $END$&#10;}" description="Match expression" toReformat="false" toShortenFQNames="false">
+    <variable name="EXPR" expression="" defaultValue="&quot;val&quot;" alwaysStopAt="true"/>
+    <variable name="PAT" expression="" defaultValue="&quot;_&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="iflet" value="if let $PAT$ = $EXPR$ {&#10;&#9;$END$&#10;}" description="if let pattern binding" toReformat="false" toShortenFQNames="false">
+    <variable name="PAT" expression="" defaultValue="&quot;.Some(v)&quot;" alwaysStopAt="true"/>
+    <variable name="EXPR" expression="" defaultValue="&quot;opt&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="defer" value="defer {&#10;&#9;$END$&#10;}" description="Defer cleanup block" toReformat="false" toShortenFQNames="false">
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+  <template name="asm" value="asm (.Pure, out $OUT$) {&#10;&#9;$END$&#10;}" description="Inline assembly block" toReformat="false" toShortenFQNames="false">
+    <variable name="OUT" expression="" defaultValue="&quot;res&quot;" alwaysStopAt="true"/>
+    <context>
+      <option name="LIN" value="true"/>
+    </context>
+  </template>
+</templateSet>

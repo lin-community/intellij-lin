@@ -1,0 +1,66 @@
+<idea-plugin require-restart="true">
+    <id>dev.linlang.lin</id>
+    <name>Lin</name>
+    <vendor url="https://github.com/lin-community/intellij-lin">Lin Community</vendor>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.redhat.devtools.lsp4ij</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <fileType name="Lin"
+                  implementationClass="dev.linlang.lin.LinFileType"
+                  fieldName="INSTANCE"
+                  language="Lin"
+                  extensions="lin"/>
+        <lang.parserDefinition language="Lin"
+                               implementationClass="dev.linlang.lin.psi.LinParserDefinition"/>
+        <lang.syntaxHighlighterFactory language="Lin"
+                                       implementationClass="dev.linlang.lin.highlight.LinSyntaxHighlighterFactory"/>
+        <colorSettingsPage implementation="dev.linlang.lin.highlight.LinColorSettingsPage"/>
+        <additionalTextAttributes scheme="Default" file="colorSchemes/LinDefault.xml"/>
+        <additionalTextAttributes scheme="Darcula" file="colorSchemes/LinDarcula.xml"/>
+        <lang.braceMatcher language="Lin"
+                           implementationClass="dev.linlang.lin.editor.LinBraceMatcher"/>
+        <lang.commenter language="Lin"
+                        implementationClass="dev.linlang.lin.editor.LinCommenter"/>
+        <lang.quoteHandler language="Lin"
+                           implementationClass="dev.linlang.lin.editor.LinQuoteHandler"/>
+        <lang.foldingBuilder language="Lin"
+                             implementationClass="dev.linlang.lin.editor.LinFoldingBuilder"/>
+
+        <annotator language="Lin"
+                   implementationClass="dev.linlang.lin.annotator.LinSemanticAnnotator"/>
+        <gotoDeclarationHandler implementation="dev.linlang.lin.navigation.LinConfigGotoDeclarationHandler"
+                                order="first"/>
+        <gotoDeclarationHandler implementation="dev.linlang.lin.navigation.LinGotoDeclarationHandler"/>
+
+        <runLineMarkerContributor language="Lin"
+                                  implementationClass="dev.linlang.lin.run.LinRunLineMarkerContributor"/>
+
+        <defaultLiveTemplates file="/liveTemplates/Lin.xml"/>
+        <liveTemplateContext contextId="LIN"
+                             implementation="dev.linlang.lin.template.LinTemplateContextType"/>
+
+        <notificationGroup id="Lin" displayType="BALLOON"/>
+
+        <applicationService serviceImplementation="dev.linlang.lin.LinSettings"/>
+        <applicationConfigurable parentId="tools"
+                                 instance="dev.linlang.lin.LinConfigurable"
+                                 id="dev.linlang.lin.settings"
+                                 displayName="Lin"/>
+    </extensions>
+
+    <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
+        <server id="linLsp"
+                name="Lin Language Server"
+                factoryClass="dev.linlang.lin.LinLanguageServerFactory">
+            <description><![CDATA[
+                The built-in <code>lin lsp</code> language server. Provides diagnostics, hover,
+                go to definition, find usages, rename, completion, document symbols, and formatting.
+            ]]></description>
+        </server>
+        <languageMapping language="Lin"
+                         serverId="linLsp"
+                         languageId="lin"/>
+    </extensions>
+</idea-plugin>
