@@ -11,6 +11,7 @@ import com.intellij.psi.tree.IElementType;
 import com.intellij.psi.util.PsiTreeUtil;
 import dev.linlang.lin.lexer.LinTokenTypes;
 import dev.linlang.lin.psi.LinFile;
+import dev.linlang.lin.spec.LinSpecFile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -26,7 +27,7 @@ public final class LinFoldingBuilder extends FoldingBuilderEx implements DumbAwa
         List<FoldingDescriptor> descriptors = new ArrayList<>();
         Set<TextRange> seen = new HashSet<>();
 
-        if (root instanceof LinFile) {
+        if (root instanceof LinFile || root instanceof LinSpecFile) {
             addImportGroupFold(root, document, descriptors, seen);
         }
 

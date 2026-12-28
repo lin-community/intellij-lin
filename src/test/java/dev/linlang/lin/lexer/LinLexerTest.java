@@ -85,6 +85,41 @@ public final class LinLexerTest {
     }
 
     @Test
+    public void backtickEscapedIdentifiers() {
+        List<Tok> valid = lexNonWs("let `type` = `match`(`fun`, `true`, `Self`, `I64`, `排序`, `foo_1`)");
+        assertTrue(valid.stream().noneMatch(t -> t.type() == TokenType.BAD_CHARACTER));
+        assertEquals(LinTokenTypes.KEYWORD, valid.get(0).type());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(1).type());
+        assertEquals("`type`", valid.get(1).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(3).type());
+        assertEquals("`match`", valid.get(3).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(5).type());
+        assertEquals("`fun`", valid.get(5).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(7).type());
+        assertEquals("`true`", valid.get(7).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(9).type());
+        assertEquals("`Self`", valid.get(9).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(11).type());
+        assertEquals("`I64`", valid.get(11).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(13).type());
+        assertEquals("`排序`", valid.get(13).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, valid.get(15).type());
+        assertEquals("`foo_1`", valid.get(15).text());
+
+        // Invalid backtick identifiers produce BAD_CHARACTER without swallowing subsequent lines
+        assertEquals(TokenType.BAD_CHARACTER, lexNonWs("``").get(0).type());
+        assertEquals(TokenType.BAD_CHARACTER, lexNonWs("`123`").get(0).type());
+        assertEquals(TokenType.BAD_CHARACTER, lexNonWs("`a b`").get(0).type());
+
+        List<Tok> unterminated = lexNonWs("`unterminated\nlet x = 1");
+        assertEquals(TokenType.BAD_CHARACTER, unterminated.get(0).type());
+        assertEquals("`", unterminated.get(0).text());
+        assertEquals(LinTokenTypes.IDENTIFIER, unterminated.get(1).type());
+        assertEquals(LinTokenTypes.KEYWORD, unterminated.get(2).type());
+        assertEquals("let", unterminated.get(2).text());
+    }
+
+    @Test
     public void stringsRawMultilineNestedInterpolationsAndBytes() {
         List<Tok> nested = lexNonWs("#\"a = $#{b + \"${c}\"}\"#");
         assertTrue(nested.stream().anyMatch(t -> t.type() == LinTokenTypes.INTERP_START && t.text().equals("$#{")));

@@ -12,10 +12,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Hand-written stateful lexer covering Lin 0.21.0:
+ * Hand-written stateful lexer covering Lin 0.21.0 / 0.22.0:
  * <ul>
  *   <li>Four comment forms: {@code //}, {@code ///} (excluding {@code ////}), {@code //!}, nested {@code /* ... *\/}</li>
- *   <li>30 reserved keywords, booleans, {@code Self}, {@code BuildTarget}, built-in types, Unicode UAX #31 identifiers</li>
+ *   <li>30 reserved keywords, booleans, {@code Self}, {@code BuildTarget}, built-in types, Unicode UAX #31 and backtick-escaped identifiers</li>
  *   <li>Extended raw/multiline strings ({@code #"..."#}, {@code ##"..."##}, {@code #"""..."""#}) with nested interpolations</li>
  *   <li>Byte/char literals ({@code '...'}, {@code b'...'}, {@code b"..."}, {@code b#"..."#})</li>
  *   <li>Decimal/hex/bin/oct literals with {@code _} and suffixes {@code i8..i128/isize/u8..u128/usize/f16/f32/f64}, hex floats</li>
@@ -387,6 +387,12 @@ public final class LinLexer extends LexerBase {
             return;
         }
 
+        // Backtick-escaped identifier: `type`, `match`, etc. (Lin 0.22.0)
+        if (c == '`') {
+            lexBacktickIdentifier();
+            return;
+        }
+
         // Numbers
         if (isAsciiDigit(c)) {
             lexNumber();
@@ -652,6 +658,45 @@ public final class LinLexer extends LexerBase {
             tokenEnd = Math.min(endOffset, p);
             tokenType = TokenType.BAD_CHARACTER;
         }
+    }
+
+    private void lexBacktickIdentifier() {
+        int p = tokenStart + 1;
+        while (p < endOffset) {
+            char ch = buffer.charAt(p);
+            if (ch == '`' || ch == '\n' || ch == '\r') {
+                break;
+            }
+            p++;
+        }
+        if (p >= endOffset || buffer.charAt(p) != '`') {
+            // Unterminated backtick on this line: emit single BAD_CHARACTER to avoid swallowing the line.
+            tokenEnd = tokenStart + 1;
+            tokenType = TokenType.BAD_CHARACTER;
+            return;
+        }
+        int innerStart = tokenStart + 1;
+        int innerEnd = p;
+        tokenEnd = p + 1;
+        if (innerStart >= innerEnd) {
+            tokenType = TokenType.BAD_CHARACTER;
+            return;
+        }
+        int firstCp = Character.codePointAt(buffer, innerStart);
+        if (!isIdentStart(firstCp)) {
+            tokenType = TokenType.BAD_CHARACTER;
+            return;
+        }
+        int q = innerStart + Character.charCount(firstCp);
+        while (q < innerEnd) {
+            int cp = Character.codePointAt(buffer, q);
+            if (!isIdentCont(cp)) {
+                tokenType = TokenType.BAD_CHARACTER;
+                return;
+            }
+            q += Character.charCount(cp);
+        }
+        tokenType = LinTokenTypes.IDENTIFIER;
     }
 
     private void lexNumber() {

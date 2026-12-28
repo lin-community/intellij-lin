@@ -5,6 +5,7 @@ import com.intellij.lang.PsiBuilder;
 import com.intellij.lang.PsiParser;
 import com.intellij.psi.tree.IElementType;
 import dev.linlang.lin.lexer.LinTokenTypes;
+import dev.linlang.lin.spec.LinSpecTokenTypes;
 import org.jetbrains.annotations.NotNull;
 
 /**
@@ -48,7 +49,7 @@ public final class LinParser implements PsiParser {
                 builder.advanceLexer();
                 break;
             }
-            if (type == LinTokenTypes.KEYWORD) {
+            if (type == LinTokenTypes.KEYWORD || type == LinSpecTokenTypes.SPEC_KEYWORD) {
                 break;
             }
             if (type == LinTokenTypes.AT) {

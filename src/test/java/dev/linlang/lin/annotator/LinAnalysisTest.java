@@ -144,4 +144,83 @@ public final class LinAnalysisTest {
         assertTrue(spansOf(res, src, "Field").stream().anyMatch(s -> s.kind() == LinAnalysis.HighlightKind.FIELD));
         assertTrue(spansOf(res, src, "Helper").stream().anyMatch(s -> s.kind() == LinAnalysis.HighlightKind.FUNCTION_CALL));
     }
+
+    @Test
+    public void arrowLambdasAndGenericTrailingLambdas() {
+        String src = """
+                import my.pool_ext
+
+                fun Handle(pool: Pool) {
+                    var req = "outer"
+                    let handler = req => req.path
+                    let mutFn = var x => x + 1
+                    let add = (a: I64, var b: I64) => {
+                        b += a
+                        b
+                    }
+                    pool.With[Conn] { st =>
+                        let r = st.Query(handler)
+                        Println(r)
+                    }
+                    let sum = Fold[I64](0) { acc, item => acc + item }
+                    let _ = pool.With[Unit] { unusedSt => 42 }
+                    let _ = unusedReq => 0
+                    Println(mutFn, add, sum)
+                }
+                """;
+        var res = LinAnalysis.analyze(
+                src,
+                Set.of(),
+                false,
+                true,
+                mod -> "my.pool_ext".equals(mod) ? Set.of("With") : Set.of()
+        );
+
+        // Generic trailing lambda call `pool.With[Conn] { ... }` preserves extension-method import
+        assertTrue("Extension-method import my.pool_ext should be kept used: " + res.unusedImports(),
+                res.unusedImports().isEmpty());
+
+        // Single-param arrow lambda `req => req.path` registers PARAMETER binding and shadows outer `var req`
+        int reqDecl = src.indexOf("req =>");
+        int reqRef = src.indexOf("req.path");
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == reqDecl && s.kind() == LinAnalysis.HighlightKind.PARAMETER));
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == reqRef && s.kind() == LinAnalysis.HighlightKind.PARAMETER));
+
+        // Outer `var req = "outer"` was shadowed (not used by lambda's `req`), so ONLY `req` (outer) is unused local —
+        // NONE of the lambda parameters (req, x, a, b, st, acc, item, unusedSt, unusedReq) are flagged unused!
+        List<String> unusedLocalNames = res.unusedLocals().stream()
+                .map(LinAnalysis.UnusedLocalSpan::name)
+                .toList();
+        assertEquals(List.of("req"), unusedLocalNames);
+        assertEquals(src.indexOf("req = \"outer\""), res.unusedLocals().get(0).start());
+
+        // Generic trailing lambda `pool.With[Conn] { st => ... }` highlights `With` as FUNCTION_CALL and `st` as PARAMETER
+        int withPos = src.indexOf("With[Conn]");
+        int stDecl = src.indexOf("st =>");
+        int stRef = src.indexOf("st.Query");
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == withPos && s.kind() == LinAnalysis.HighlightKind.FUNCTION_CALL));
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == stDecl && s.kind() == LinAnalysis.HighlightKind.PARAMETER));
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == stRef && s.kind() == LinAnalysis.HighlightKind.PARAMETER));
+
+        // Multi-param generic trailing lambda `Fold[I64](0) { acc, item => acc + item }`
+        int accDecl = src.indexOf("acc, item");
+        int itemRef = src.indexOf("item }", src.indexOf("acc +"));
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == accDecl && s.kind() == LinAnalysis.HighlightKind.PARAMETER));
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == itemRef && s.kind() == LinAnalysis.HighlightKind.PARAMETER));
+
+        // Mutable arrow lambda `var x => x + 1` and parenthesized `(a: I64, var b: I64) => { ... }`
+        int xRef = src.indexOf("x + 1");
+        int bRef = src.indexOf("b += a");
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == xRef && s.kind() == LinAnalysis.HighlightKind.MUTABLE_VAR));
+        assertTrue(res.highlights().stream().anyMatch(
+                s -> s.start() == bRef && s.kind() == LinAnalysis.HighlightKind.MUTABLE_VAR));
+    }
 }

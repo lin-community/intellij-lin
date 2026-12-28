@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Added full **`.lins` (Lin Spec)** support under `dev.linlang.lin.spec`: `LinSpecLanguage`, `LinSpecFileType`, `LinSpecTokenTypes` (22 contract keywords & 8 policy capabilities aligned with `linlang-dev/lin` `lins.tmLanguage.json`), `LinSpecLexer`, `LinSpecSyntaxHighlighter`, `LinSpecFile`, `LinSpecParserDefinition`, brace matching, commenting, quote handling, code folding, and LSP4IJ `languageId="lins"` mapping.
+- Added offline go-to-declaration fallback in `LinGotoDeclarationHandler`: clicking a `fun`/`struct`/`enum`/`trait` name (including `fun Type.Method`) in `*.lins` jumps to the matching declaration in sibling `*.lin` files when `linLsp` is inactive.
+- Added gutter Run icons in `.lins` files (`spec module` and `fun` contracts) executing `lin spec verify` via `LinCommandRunner`.
+- Added Lin 0.22.0 **backtick-escaped identifier** support (e.g. `` `type` ``, `` `match` ``) in `LinLexer`.
+- Upgraded `LinModuleResolver` for the **0.22.0 global read-only package cache** (`$LIN_HOME/cache/pkg/<host>/<owner>/<repo>/<rev>/lin.toml`, checking `LIN_HOME`, `resolveSysroot(...)`, and `~/.lin/cache/pkg/` across 3-level `<host>/<owner>/<name>/<rev>` and legacy 2-level `<owner>/<name>/<ver>` layouts, plus legacy `.lin/deps/`) and added `lin.toml` navigation support for `[dev-dependencies]`, `[features]`, `[audit]`, and `[registries]`.
+- Enhanced `LinAnalysis` to register parameter bindings for single-param unparenthesized arrow lambdas (`req => req.path`), parenthesized arrow lambdas, and generic trailing lambdas (`pool.With[T] { st => ... }`) so lambda parameters are properly highlighted, shadow outer bindings, and are never falsely flagged unused.
+
 ## 0.2.0
 
 - Rebuilt as a native hybrid **pure Java 21** plugin (zero Kotlin runtime dependency, zero `org.jetbrains.plugins.textmate` dependency, zero `org.toml.lang` dependency).

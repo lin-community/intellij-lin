@@ -6,6 +6,7 @@ import org.jetbrains.annotations.Nullable;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -13,6 +14,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -60,16 +62,29 @@ public final class LinModuleResolver {
 
     public record LockPackage(
             @NotNull String name,
+            @Nullable String pkg,
             @Nullable String version,
             @Nullable String path,
             @Nullable String source,
+            @Nullable String git,
+            @Nullable String rev,
+            @Nullable String subdir,
             int line
     ) {
+        public LockPackage(
+                @NotNull String name,
+                @Nullable String version,
+                @Nullable String path,
+                @Nullable String source,
+                int line
+        ) {
+            this(name, null, version, path, source, null, null, null, line);
+        }
     }
 
     private static final Pattern SEMVER_PATTERN = Pattern.compile("^(\\d+)\\.(\\d+)\\.(\\d+)(?:-(.+))?$");
     private static final Pattern DECL_LINE_PATTERN = Pattern.compile(
-            "^\\s*(?:(?:pub|internal)\\s+)?(?:fun|struct|enum|trait|type|const|let|var)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\b"
+            "^\\s*(?:(?:pub|internal)\\s+)?(?:fun|struct|enum|trait|type|const|let|var)\\s+(`?[\\p{L}_][\\p{L}\\p{N}_]*`?)(?![\\p{L}\\p{N}_])"
     );
     private static final Pattern DEF_HEADER_PATTERN = Pattern.compile("^\\s*(?:pub\\s+|internal\\s+)?def\\b");
     private static final Pattern METHOD_DECL_PATTERN = Pattern.compile(
@@ -255,9 +270,13 @@ public final class LinModuleResolver {
         List<LockPackage> result = new ArrayList<>();
         boolean inPkg = false;
         String name = null;
+        String pkg = null;
         String version = null;
         String path = null;
         String source = null;
+        String git = null;
+        String rev = null;
+        String subdir = null;
         int line = 0;
 
         for (int i = 0; i < lines.length; i++) {
@@ -268,26 +287,34 @@ public final class LinModuleResolver {
             }
             if (stripped.startsWith("[[") && stripped.endsWith("]]")) {
                 if (inPkg && name != null) {
-                    result.add(new LockPackage(name, version, path, source, line));
+                    result.add(new LockPackage(name, pkg, version, path, source, git, rev, subdir, line));
                 }
                 String sec = stripped.substring(2, stripped.length() - 2).trim();
                 inPkg = "package".equals(sec);
                 name = null;
+                pkg = null;
                 version = null;
                 path = null;
                 source = null;
+                git = null;
+                rev = null;
+                subdir = null;
                 line = lineNo;
                 continue;
             }
             if (stripped.startsWith("[") && stripped.endsWith("]")) {
                 if (inPkg && name != null) {
-                    result.add(new LockPackage(name, version, path, source, line));
+                    result.add(new LockPackage(name, pkg, version, path, source, git, rev, subdir, line));
                 }
                 inPkg = false;
                 name = null;
+                pkg = null;
                 version = null;
                 path = null;
                 source = null;
+                git = null;
+                rev = null;
+                subdir = null;
                 continue;
             }
             if (!inPkg) {
@@ -304,15 +331,19 @@ public final class LinModuleResolver {
                     name = value;
                     line = lineNo;
                 }
+                case "pkg" -> pkg = value;
                 case "version" -> version = value;
                 case "path" -> path = value;
                 case "source" -> source = value;
+                case "git" -> git = value;
+                case "rev" -> rev = value;
+                case "subdir" -> subdir = value;
                 default -> {
                 }
             }
         }
         if (inPkg && name != null) {
-            result.add(new LockPackage(name, version, path, source, line));
+            result.add(new LockPackage(name, pkg, version, path, source, git, rev, subdir, line));
         }
         return result;
     }
@@ -323,12 +354,27 @@ public final class LinModuleResolver {
             @Nullable String pkgCoord,
             @Nullable String userHome
     ) {
+        return resolveDependency(pkgRoot, explicitPath, pkgCoord, null, null, userHome);
+    }
+
+    public static @Nullable ResolvedTarget resolveDependency(
+            @NotNull Path pkgRoot,
+            @Nullable String explicitPath,
+            @Nullable String pkgCoord,
+            @Nullable String executablePath,
+            @Nullable String linHome,
+            @Nullable String userHome
+    ) {
         // 1. Explicit path dependency
         if (explicitPath != null && !explicitPath.isBlank()) {
-            Path resolved = pkgRoot.resolve(explicitPath.trim()).normalize();
-            ResolvedTarget local = toTomlOrDirTarget(resolved);
-            if (local != null) {
-                return local;
+            try {
+                Path resolved = pkgRoot.resolve(explicitPath.trim()).normalize();
+                ResolvedTarget local = toTomlOrDirTarget(resolved);
+                if (local != null) {
+                    return local;
+                }
+            } catch (InvalidPathException ignored) {
+                // Ignore malformed explicit path.
             }
         }
 
@@ -344,54 +390,74 @@ public final class LinModuleResolver {
             name = coord.substring(slash + 1);
         }
 
+        // Read lockfile once so we can infer owner/name/host/rev/version and fall back to lock line.
+        Path lockFile = pkgRoot.resolve("lin.lock");
+        List<LockPackage> locks = Files.isRegularFile(lockFile) ? parseLinLock(lockFile) : List.of();
+        LockPackage matchingLock = findLockEntry(locks, coord, name);
+        if (owner == null && matchingLock != null) {
+            String[] inferred = inferOwnerAndName(matchingLock);
+            if (inferred != null) {
+                owner = inferred[0];
+                name = inferred[1];
+            }
+        }
+        String lockSubdir = matchingLock != null ? matchingLock.subdir() : null;
+
         Path parent = pkgRoot.getParent();
         // 2. Sibling workspace layouts: ../<name> and ../showcase/<name>
-        if (parent != null) {
+        if (parent != null && isSafeSegment(name)) {
             Path sibling = parent.resolve(name);
-            ResolvedTarget t = toTomlTarget(sibling);
+            ResolvedTarget t = toTomlTargetWithSubdir(sibling, lockSubdir);
             if (t != null) {
                 return t;
             }
             Path showcaseSibling = parent.resolve("showcase").resolve(name);
-            t = toTomlTarget(showcaseSibling);
+            t = toTomlTargetWithSubdir(showcaseSibling, lockSubdir);
             if (t != null) {
                 return t;
             }
         }
 
-        // 3. Project-local .lin/deps/<owner>/<name>
+        // 3. Project-local legacy .lin/deps/<owner>/<name> or .lin/deps/<name>
         Path depsDir = pkgRoot.resolve(".lin").resolve("deps");
-        Path localDep = owner != null ? depsDir.resolve(owner).resolve(name) : depsDir.resolve(name);
-        ResolvedTarget t = toTomlTarget(localDep);
-        if (t != null) {
-            return t;
+        if (owner != null && isSafeSegment(owner) && isSafeSegment(name)) {
+            ResolvedTarget t = toTomlTargetWithSubdir(depsDir.resolve(owner).resolve(name), lockSubdir);
+            if (t != null) {
+                return t;
+            }
+        }
+        if (isSafeSegment(name)) {
+            ResolvedTarget t = toTomlTargetWithSubdir(depsDir.resolve(name), lockSubdir);
+            if (t != null) {
+                return t;
+            }
         }
 
-        // Read lockfile once for both version preference (4) and fallback line target (5).
-        Path lockFile = pkgRoot.resolve("lin.lock");
-        List<LockPackage> locks = Files.isRegularFile(lockFile) ? parseLinLock(lockFile) : List.of();
-        LockPackage matchingLock = findLockEntry(locks, coord, name);
+        // 4. Global read-only package cache (0.22.0 3-level <host>/<owner>/<repo>/<rev> and legacy 2-level <owner>/<name>/<ver>)
+        if (owner != null && isSafeSegment(owner) && isSafeSegment(name)) {
+            String lockedHost = matchingLock != null ? extractGitHost(matchingLock.git()) : null;
+            String lockedRev = matchingLock != null && matchingLock.rev() != null && isSafeSegment(matchingLock.rev())
+                    ? matchingLock.rev() : null;
+            String lockedVer = matchingLock != null && matchingLock.version() != null && isSafeSegment(matchingLock.version())
+                    ? matchingLock.version() : null;
 
-        // 4. Global cache ~/.lin/cache/pkg/<owner>/<name>/<ver>/lin.toml
-        if (userHome != null && !userHome.isBlank() && owner != null) {
-            Path cachePkgDir = Paths.get(userHome.trim())
-                    .resolve(".lin").resolve("cache").resolve("pkg")
-                    .resolve(owner).resolve(name);
-            if (Files.isDirectory(cachePkgDir)) {
-                if (matchingLock != null && matchingLock.version() != null && isSafeSegment(matchingLock.version())) {
-                    Path lockedDir = cachePkgDir.resolve(matchingLock.version());
-                    ResolvedTarget lockedTarget = toTomlTarget(lockedDir);
-                    if (lockedTarget != null) {
-                        return lockedTarget;
-                    }
+            for (Path cacheRoot : collectPkgCacheRoots(executablePath, linHome, userHome)) {
+                if (!Files.isDirectory(cacheRoot)) {
+                    continue;
                 }
-                List<String> versions = listSubdirNames(cachePkgDir);
-                versions.sort(LinModuleResolver::compareSemverDesc);
-                for (String ver : versions) {
-                    ResolvedTarget verTarget = toTomlTarget(cachePkgDir.resolve(ver));
-                    if (verTarget != null) {
-                        return verTarget;
-                    }
+                // 4a. 0.22.0 3-level: <cacheRoot>/<host>/<owner>/<repo>/<rev>/lin.toml
+                ResolvedTarget threeLevel = resolveThreeLevelCache(
+                        cacheRoot, lockedHost, owner, name, lockedRev, lockedVer, lockSubdir
+                );
+                if (threeLevel != null) {
+                    return threeLevel;
+                }
+                // 4b. Legacy 2-level: <cacheRoot>/<owner>/<name>/<ver>/lin.toml
+                ResolvedTarget twoLevel = resolveTwoLevelCache(
+                        cacheRoot, owner, name, lockedVer, lockedRev, lockSubdir
+                );
+                if (twoLevel != null) {
+                    return twoLevel;
                 }
             }
         }
@@ -401,6 +467,209 @@ public final class LinModuleResolver {
             return new ResolvedTarget(lockFile, matchingLock.line());
         }
         return null;
+    }
+
+    private static @NotNull List<Path> collectPkgCacheRoots(
+            @Nullable String executablePath,
+            @Nullable String linHome,
+            @Nullable String userHome
+    ) {
+        Set<Path> roots = new LinkedHashSet<>();
+        if (linHome != null && !linHome.isBlank()) {
+            try {
+                Path lh = Paths.get(linHome.trim()).toAbsolutePath().normalize();
+                roots.add(lh.resolve("cache").resolve("pkg"));
+                roots.add(lh.resolve(".lin").resolve("cache").resolve("pkg"));
+            } catch (InvalidPathException ignored) {
+                // Skip invalid LIN_HOME.
+            }
+        }
+        Path sysroot = resolveSysroot(executablePath, linHome);
+        if (sysroot != null) {
+            Path normSysroot = sysroot.toAbsolutePath().normalize();
+            roots.add(normSysroot.resolve("cache").resolve("pkg"));
+            roots.add(normSysroot.resolve(".lin").resolve("cache").resolve("pkg"));
+            Path sysParent = normSysroot.getParent();
+            if (sysParent != null && sysParent.getFileName() != null
+                    && "toolchains".equals(sysParent.getFileName().toString())
+                    && sysParent.getParent() != null) {
+                roots.add(sysParent.getParent().resolve("cache").resolve("pkg"));
+            }
+        }
+        if (userHome != null && !userHome.isBlank()) {
+            try {
+                Path uh = Paths.get(userHome.trim()).toAbsolutePath().normalize();
+                roots.add(uh.resolve(".lin").resolve("cache").resolve("pkg"));
+            } catch (InvalidPathException ignored) {
+                // Skip invalid userHome.
+            }
+        }
+        return new ArrayList<>(roots);
+    }
+
+    private static @Nullable ResolvedTarget resolveThreeLevelCache(
+            @NotNull Path cacheRoot,
+            @Nullable String preferredHost,
+            @NotNull String owner,
+            @NotNull String name,
+            @Nullable String lockedRev,
+            @Nullable String lockedVer,
+            @Nullable String subdir
+    ) {
+        List<String> hosts = new ArrayList<>();
+        if (preferredHost != null && isSafeSegment(preferredHost)) {
+            hosts.add(preferredHost);
+        }
+        List<String> discovered = listSubdirNames(cacheRoot);
+        discovered.sort(String::compareTo);
+        for (String h : discovered) {
+            if (!hosts.contains(h) && isSafeSegment(h)) {
+                hosts.add(h);
+            }
+        }
+        for (String host : hosts) {
+            Path pkgDir = cacheRoot.resolve(host).resolve(owner).resolve(name);
+            if (!Files.isDirectory(pkgDir)) {
+                continue;
+            }
+            if (lockedRev != null) {
+                ResolvedTarget exact = toTomlTargetWithSubdir(pkgDir.resolve(lockedRev), subdir);
+                if (exact != null) {
+                    return exact;
+                }
+            }
+            if (lockedVer != null) {
+                ResolvedTarget ver = toTomlTargetWithSubdir(pkgDir.resolve(lockedVer), subdir);
+                if (ver != null) {
+                    return ver;
+                }
+            }
+            List<String> revs = listSubdirNames(pkgDir);
+            revs.sort(LinModuleResolver::compareSemverDesc);
+            for (String rev : revs) {
+                ResolvedTarget target = toTomlTargetWithSubdir(pkgDir.resolve(rev), subdir);
+                if (target != null) {
+                    return target;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static @Nullable ResolvedTarget resolveTwoLevelCache(
+            @NotNull Path cacheRoot,
+            @NotNull String owner,
+            @NotNull String name,
+            @Nullable String lockedVer,
+            @Nullable String lockedRev,
+            @Nullable String subdir
+    ) {
+        Path cachePkgDir = cacheRoot.resolve(owner).resolve(name);
+        if (!Files.isDirectory(cachePkgDir)) {
+            return null;
+        }
+        if (lockedVer != null) {
+            ResolvedTarget lockedTarget = toTomlTargetWithSubdir(cachePkgDir.resolve(lockedVer), subdir);
+            if (lockedTarget != null) {
+                return lockedTarget;
+            }
+        }
+        if (lockedRev != null) {
+            ResolvedTarget revTarget = toTomlTargetWithSubdir(cachePkgDir.resolve(lockedRev), subdir);
+            if (revTarget != null) {
+                return revTarget;
+            }
+        }
+        List<String> versions = listSubdirNames(cachePkgDir);
+        versions.sort(LinModuleResolver::compareSemverDesc);
+        for (String ver : versions) {
+            ResolvedTarget verTarget = toTomlTargetWithSubdir(cachePkgDir.resolve(ver), subdir);
+            if (verTarget != null) {
+                return verTarget;
+            }
+        }
+        return null;
+    }
+
+    private static @Nullable String[] inferOwnerAndName(@NotNull LockPackage lp) {
+        if (lp.pkg() != null) {
+            int slash = lp.pkg().indexOf('/');
+            if (slash > 0 && slash < lp.pkg().length() - 1) {
+                return new String[]{lp.pkg().substring(0, slash), lp.pkg().substring(slash + 1)};
+            }
+        }
+        if (lp.git() != null) {
+            String g = lp.git().trim();
+            if (g.endsWith(".git")) {
+                g = g.substring(0, g.length() - 4);
+            }
+            while (g.endsWith("/")) {
+                g = g.substring(0, g.length() - 1);
+            }
+            int colon = g.indexOf(':');
+            if (!g.contains("://") && colon > 0 && colon < g.length() - 1) {
+                g = g.substring(colon + 1);
+            }
+            int lastSlash = g.lastIndexOf('/');
+            if (lastSlash > 0 && lastSlash < g.length() - 1) {
+                int prevSlash = g.lastIndexOf('/', lastSlash - 1);
+                String repo = g.substring(lastSlash + 1);
+                String owner = prevSlash >= 0 ? g.substring(prevSlash + 1, lastSlash) : g.substring(0, lastSlash);
+                if (isSafeSegment(owner) && isSafeSegment(repo)) {
+                    return new String[]{owner, repo};
+                }
+            }
+        }
+        return null;
+    }
+
+    static @Nullable String extractGitHost(@Nullable String gitUrl) {
+        if (gitUrl == null) {
+            return null;
+        }
+        String s = gitUrl.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        String rest;
+        int schemeIdx = s.indexOf("://");
+        if (schemeIdx > 0) {
+            rest = s.substring(schemeIdx + 3);
+            int atIdx = rest.indexOf('@');
+            int slashIdx = rest.indexOf('/');
+            if (atIdx >= 0 && (slashIdx < 0 || atIdx < slashIdx)) {
+                rest = rest.substring(atIdx + 1);
+            }
+            slashIdx = rest.indexOf('/');
+            if (slashIdx >= 0) {
+                rest = rest.substring(0, slashIdx);
+            }
+        } else if (s.contains("@") && s.contains(":")) {
+            int atIdx = s.indexOf('@');
+            int colonIdx = s.indexOf(':', atIdx + 1);
+            if (colonIdx <= atIdx + 1) {
+                return null;
+            }
+            rest = s.substring(atIdx + 1, colonIdx);
+        } else {
+            return null;
+        }
+        int portIdx = rest.indexOf(':');
+        if (portIdx >= 0) {
+            rest = rest.substring(0, portIdx);
+        }
+        String host = rest.toLowerCase(Locale.ROOT).trim();
+        if (host.isEmpty() || host.startsWith(".") || host.startsWith("-") || !isSafeSegment(host)) {
+            return null;
+        }
+        for (int i = 0; i < host.length(); i++) {
+            char ch = host.charAt(i);
+            boolean ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-';
+            if (!ok) {
+                return null;
+            }
+        }
+        return host;
     }
 
     public static @Nullable ResolvedTarget resolveImport(
@@ -458,7 +727,9 @@ public final class LinModuleResolver {
             DepEntry dep = findDepForHead(toml.dependencies(), head);
             if (dep != null) {
                 String coord = dep.pkg() != null ? dep.pkg() : dep.alias();
-                ResolvedTarget depTarget = resolveDependency(pkgRoot, dep.path(), coord, userHome);
+                ResolvedTarget depTarget = resolveDependency(
+                        pkgRoot, dep.path(), coord, executablePath, linHome, userHome
+                );
                 if (depTarget != null && depTarget.path().getFileName() != null
                         && "lin.toml".equals(depTarget.path().getFileName().toString())) {
                     Path depRoot = depTarget.path().getParent();
@@ -663,10 +934,10 @@ public final class LinModuleResolver {
             return null;
         }
         if ("lin.toml".equals(fileName)) {
-            return resolveLinTomlTarget(pkgRoot, content, lineIndex, columnIndex, userHome);
+            return resolveLinTomlTarget(pkgRoot, content, lineIndex, columnIndex, executablePath, linHome, userHome);
         }
         if ("lin.lock".equals(fileName)) {
-            return resolveLinLockTarget(pkgRoot, content, lineIndex, userHome);
+            return resolveLinLockTarget(pkgRoot, content, lineIndex, executablePath, linHome, userHome);
         }
         return null;
     }
@@ -676,6 +947,8 @@ public final class LinModuleResolver {
             @NotNull String content,
             int lineIndex,
             int columnIndex,
+            @Nullable String executablePath,
+            @Nullable String linHome,
             @Nullable String userHome
     ) {
         String[] lines = content.split("\\r?\\n", -1);
@@ -683,20 +956,27 @@ public final class LinModuleResolver {
             return null;
         }
         String section = "";
-        boolean inInputs = false;
-        for (int i = 0; i <= lineIndex; i++) {
+        String activeArrayKey = null;
+        for (int i = 0; i < lineIndex; i++) {
             String stripped = stripTomlComment(lines[i]).trim();
-            if (i < lineIndex) {
-                if (stripped.startsWith("[[") && stripped.endsWith("]]")) {
-                    section = stripped.substring(2, stripped.length() - 2).trim();
-                    inInputs = false;
-                } else if (stripped.startsWith("[") && stripped.endsWith("]")) {
-                    section = stripped.substring(1, stripped.length() - 1).trim();
-                    inInputs = false;
-                } else if ("generators".equals(section) && stripped.startsWith("inputs") && stripped.contains("[") && !stripped.contains("]")) {
-                    inInputs = true;
-                } else if (inInputs && stripped.contains("]")) {
-                    inInputs = false;
+            if (stripped.startsWith("[[") && stripped.endsWith("]]")) {
+                section = stripped.substring(2, stripped.length() - 2).trim();
+                activeArrayKey = null;
+            } else if (stripped.startsWith("[") && stripped.endsWith("]")) {
+                section = stripped.substring(1, stripped.length() - 1).trim();
+                activeArrayKey = null;
+            } else if (activeArrayKey != null) {
+                if (stripped.contains("]")) {
+                    activeArrayKey = null;
+                }
+            } else {
+                int eq = findTomlEquals(stripped);
+                if (eq >= 0) {
+                    String k = unquoteToml(stripped.substring(0, eq).trim());
+                    String v = stripped.substring(eq + 1).trim();
+                    if (v.startsWith("[") && !v.contains("]")) {
+                        activeArrayKey = k;
+                    }
                 }
             }
         }
@@ -707,7 +987,7 @@ public final class LinModuleResolver {
             return null;
         }
 
-        if ("package".equals(section)) {
+        if ("package".equals(section) || "bin".equals(section) || "spec".equals(section)) {
             int eq = findTomlEquals(stripped);
             if (eq >= 0) {
                 String key = unquoteToml(stripped.substring(0, eq).trim());
@@ -728,11 +1008,84 @@ public final class LinModuleResolver {
             String value = stripped.substring(eq + 1).trim();
             DepEntry dep = parseDepEntry(key, value, lineIndex + 1);
             String coord = dep.pkg() != null ? dep.pkg() : dep.alias();
-            return resolveDependency(pkgRoot, dep.path(), coord, userHome);
+            return resolveDependency(pkgRoot, dep.path(), coord, executablePath, linHome, userHome);
+        }
+
+        if ("features".equals(section)) {
+            String picked = pickQuotedValueAt(rawLine, stripped, columnIndex, activeArrayKey != null);
+            if (picked == null || picked.isBlank()) {
+                return null;
+            }
+            TomlInfo toml = parseLinToml(content);
+            if (picked.startsWith("dep:")) {
+                String depName = picked.substring(4).trim();
+                return resolveDepByName(pkgRoot, toml, depName, executablePath, linHome, userHome);
+            }
+            int slash = picked.indexOf('/');
+            if (slash > 0) {
+                String depName = picked.substring(0, slash).trim();
+                ResolvedTarget depTarget = resolveDepByName(pkgRoot, toml, depName, executablePath, linHome, userHome);
+                if (depTarget != null) {
+                    return depTarget;
+                }
+            }
+            int featureLine = findFeatureDefinitionLine(lines, picked);
+            if (featureLine > 0) {
+                return new ResolvedTarget(pkgRoot.resolve("lin.toml"), featureLine);
+            }
+            return resolveDepByName(pkgRoot, toml, picked, executablePath, linHome, userHome);
+        }
+
+        if ("audit".equals(section)) {
+            String effectiveKey = activeArrayKey;
+            if (effectiveKey == null) {
+                int eq = findTomlEquals(stripped);
+                if (eq >= 0) {
+                    effectiveKey = unquoteToml(stripped.substring(0, eq).trim());
+                }
+            }
+            if ("deny_unsafe_deps".equals(effectiveKey) || "allow_extern".equals(effectiveKey)) {
+                String picked = pickQuotedValueAt(rawLine, stripped, columnIndex, activeArrayKey != null);
+                if (picked != null && !picked.isBlank()) {
+                    TomlInfo toml = parseLinToml(content);
+                    ResolvedTarget depTarget = resolveDepByName(pkgRoot, toml, picked, executablePath, linHome, userHome);
+                    if (depTarget != null) {
+                        return depTarget;
+                    }
+                    return resolveDependency(pkgRoot, null, picked, executablePath, linHome, userHome);
+                }
+            }
+            return null;
+        }
+
+        if ("registries".equals(section) || section.startsWith("registries.")) {
+            int eq = findTomlEquals(stripped);
+            if (eq < 0) {
+                return null;
+            }
+            String value = stripped.substring(eq + 1).trim();
+            String candidate = null;
+            if (value.startsWith("{")) {
+                Matcher m = INLINE_KV_PATTERN.matcher(value);
+                while (m.find()) {
+                    String k = m.group(1);
+                    String v = m.group(2) != null ? m.group(2) : m.group(3);
+                    if ("path".equals(k)) {
+                        candidate = v;
+                        break;
+                    }
+                    if ("index".equals(k) && candidate == null) {
+                        candidate = v;
+                    }
+                }
+            } else {
+                candidate = unquoteToml(value);
+            }
+            return resolveLocalRegistryTarget(pkgRoot, candidate);
         }
 
         if ("generators".equals(section)) {
-            if (inInputs) {
+            if ("inputs".equals(activeArrayKey)) {
                 String picked = stringAtColumn(rawLine, columnIndex);
                 if (picked != null) {
                     return resolveGlobOrPath(pkgRoot, picked);
@@ -763,10 +1116,105 @@ public final class LinModuleResolver {
         return null;
     }
 
+    private static @Nullable String pickQuotedValueAt(
+            @NotNull String rawLine,
+            @NotNull String stripped,
+            int columnIndex,
+            boolean inContinuation
+    ) {
+        if (inContinuation) {
+            return stringAtColumn(rawLine, columnIndex);
+        }
+        int eq = findTomlEquals(rawLine);
+        if (eq < 0) {
+            return null;
+        }
+        String rhsRaw = rawLine.substring(eq + 1);
+        int rhsCol = Math.max(0, columnIndex - (eq + 1));
+        String picked = stringAtColumn(rhsRaw, rhsCol);
+        if (picked != null) {
+            return picked;
+        }
+        int strippedEq = findTomlEquals(stripped);
+        if (strippedEq >= 0) {
+            List<String> items = new ArrayList<>();
+            extractQuotedStrings(stripped.substring(strippedEq + 1), items);
+            if (!items.isEmpty()) {
+                return items.get(0);
+            }
+        }
+        return null;
+    }
+
+    private static int findFeatureDefinitionLine(@NotNull String[] lines, @NotNull String featureName) {
+        String section = "";
+        for (int i = 0; i < lines.length; i++) {
+            String stripped = stripTomlComment(lines[i]).trim();
+            if (stripped.startsWith("[[") && stripped.endsWith("]]")) {
+                section = stripped.substring(2, stripped.length() - 2).trim();
+                continue;
+            }
+            if (stripped.startsWith("[") && stripped.endsWith("]")) {
+                section = stripped.substring(1, stripped.length() - 1).trim();
+                continue;
+            }
+            if ("features".equals(section)) {
+                int eq = findTomlEquals(stripped);
+                if (eq >= 0) {
+                    String key = unquoteToml(stripped.substring(0, eq).trim());
+                    if (featureName.equals(key)) {
+                        return i + 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static @Nullable ResolvedTarget resolveDepByName(
+            @NotNull Path pkgRoot,
+            @NotNull TomlInfo toml,
+            @NotNull String name,
+            @Nullable String executablePath,
+            @Nullable String linHome,
+            @Nullable String userHome
+    ) {
+        DepEntry dep = findDepForHead(toml.dependencies(), name);
+        if (dep == null) {
+            return null;
+        }
+        String coord = dep.pkg() != null ? dep.pkg() : dep.alias();
+        return resolveDependency(pkgRoot, dep.path(), coord, executablePath, linHome, userHome);
+    }
+
+    private static @Nullable ResolvedTarget resolveLocalRegistryTarget(@NotNull Path pkgRoot, @Nullable String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")
+                || lower.startsWith("ssh://") || lower.startsWith("git://")
+                || lower.startsWith("git@")) {
+            return null;
+        }
+        try {
+            Path resolved = pkgRoot.resolve(trimmed).normalize();
+            return toTomlOrDirTarget(resolved);
+        } catch (InvalidPathException ignored) {
+            return null;
+        }
+    }
+
     private static @Nullable ResolvedTarget resolveLinLockTarget(
             @NotNull Path pkgRoot,
             @NotNull String content,
             int lineIndex,
+            @Nullable String executablePath,
+            @Nullable String linHome,
             @Nullable String userHome
     ) {
         String[] lines = content.split("\\r?\\n", -1);
@@ -795,6 +1243,7 @@ public final class LinModuleResolver {
         }
 
         String name = null;
+        String pkg = null;
         String path = null;
         String source = null;
         for (int i = start + 1; i < end; i++) {
@@ -807,6 +1256,8 @@ public final class LinModuleResolver {
             String v = unquoteToml(s.substring(eq + 1).trim());
             if ("name".equals(k)) {
                 name = v;
+            } else if ("pkg".equals(k)) {
+                pkg = v;
             } else if ("path".equals(k)) {
                 path = v;
             } else if ("source".equals(k)) {
@@ -821,23 +1272,25 @@ public final class LinModuleResolver {
         }
         String curKey = unquoteToml(cur.substring(0, curEq).trim());
         String curVal = unquoteToml(cur.substring(curEq + 1).trim());
+        String coord = (pkg != null && !pkg.isBlank()) ? pkg : name;
 
         if ("path".equals(curKey)) {
-            return resolveDependency(pkgRoot, curVal, null, userHome);
+            return resolveDependency(pkgRoot, curVal, null, executablePath, linHome, userHome);
         }
         if ("source".equals(curKey)) {
             String localPath = curVal.startsWith("path+") ? curVal.substring(5) : null;
             if (localPath != null) {
-                return resolveDependency(pkgRoot, localPath, null, userHome);
+                return resolveDependency(pkgRoot, localPath, null, executablePath, linHome, userHome);
             }
-            return resolveDependency(pkgRoot, path, name, userHome);
+            return resolveDependency(pkgRoot, path, coord, executablePath, linHome, userHome);
         }
-        if ("name".equals(curKey) || "version".equals(curKey)) {
+        if ("name".equals(curKey) || "pkg".equals(curKey) || "version".equals(curKey)
+                || "rev".equals(curKey) || "git".equals(curKey)) {
             String localPath = path;
             if (localPath == null && source != null && source.startsWith("path+")) {
                 localPath = source.substring(5);
             }
-            return resolveDependency(pkgRoot, localPath, name, userHome);
+            return resolveDependency(pkgRoot, localPath, coord, executablePath, linHome, userHome);
         }
         return null;
     }
@@ -949,6 +1402,31 @@ public final class LinModuleResolver {
         return null;
     }
 
+    private static @Nullable ResolvedTarget toTomlTargetWithSubdir(@NotNull Path dir, @Nullable String subdir) {
+        if (subdir != null && !subdir.isBlank()) {
+            String[] segs = subdir.trim().split("[/\\\\]");
+            boolean safe = true;
+            Path sub = dir;
+            for (String seg : segs) {
+                if (seg.isEmpty() || ".".equals(seg)) {
+                    continue;
+                }
+                if (!isSafeSegment(seg)) {
+                    safe = false;
+                    break;
+                }
+                sub = sub.resolve(seg);
+            }
+            if (safe) {
+                ResolvedTarget subTarget = toTomlTarget(sub);
+                if (subTarget != null) {
+                    return subTarget;
+                }
+            }
+        }
+        return toTomlTarget(dir);
+    }
+
     private static @Nullable ResolvedTarget toTomlOrDirTarget(@NotNull Path target) {
         if (Files.isRegularFile(target)) {
             return new ResolvedTarget(target, 0);
@@ -991,27 +1469,71 @@ public final class LinModuleResolver {
 
     private static @Nullable LockPackage findLockEntry(@NotNull List<LockPackage> locks, @NotNull String coord, @NotNull String shortName) {
         for (LockPackage lp : locks) {
-            if (lp.name().equals(coord)) {
+            if (coord.equals(lp.pkg()) || coord.equals(lp.name())) {
                 return lp;
             }
         }
         for (LockPackage lp : locks) {
-            int slash = lp.name().lastIndexOf('/');
-            String lockShort = slash >= 0 ? lp.name().substring(slash + 1) : lp.name();
-            if (lockShort.equals(shortName)) {
+            if (lp.pkg() != null && matchesPackageName(shortName, lp.pkg())) {
+                return lp;
+            }
+            if (matchesPackageName(shortName, lp.name())) {
                 return lp;
             }
         }
         return null;
     }
 
+    /**
+     * Resolves a {@code fun}/{@code struct}/{@code enum}/{@code trait} name declared in a {@code .lins}
+     * spec file to its matching declaration in sibling {@code .lin} files within the same directory.
+     */
+    public static @Nullable ResolvedTarget findSiblingLinDeclaration(
+            @NotNull Path specFile,
+            @NotNull String symbol,
+            @Nullable String receiverType
+    ) {
+        String cleanSymbol = stripBackticks(symbol);
+        if (cleanSymbol.isEmpty()) {
+            return null;
+        }
+        Path dir = specFile.getParent();
+        if (dir == null || !Files.isDirectory(dir)) {
+            return null;
+        }
+        List<Path> siblings = listLinFilesSorted(dir, true);
+        if (siblings.size() > 128) {
+            siblings = siblings.subList(0, 128);
+        }
+        String cleanRecv = receiverType == null ? null : stripBackticks(receiverType);
+        if (cleanRecv != null && !cleanRecv.isEmpty()) {
+            for (Path sibling : siblings) {
+                int line = findMethodDeclarationLine(sibling, cleanRecv, cleanSymbol);
+                if (line > 0) {
+                    return new ResolvedTarget(sibling, line);
+                }
+            }
+        }
+        for (Path sibling : siblings) {
+            int line = findDeclarationLine(sibling, cleanSymbol);
+            if (line > 0) {
+                return new ResolvedTarget(sibling, line);
+            }
+        }
+        return null;
+    }
+
     public static int findDeclarationLine(@NotNull Path file, @NotNull String symbol) {
+        String cleanTarget = stripBackticks(symbol);
+        if (cleanTarget.isEmpty()) {
+            return 0;
+        }
         try {
             List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
             for (int i = 0; i < lines.size(); i++) {
                 String line = lines.get(i);
                 Matcher m = DECL_LINE_PATTERN.matcher(line);
-                if (m.find() && symbol.equals(m.group(1))) {
+                if (m.find() && cleanTarget.equals(stripBackticks(m.group(1)))) {
                     return i + 1;
                 }
             }
@@ -1019,6 +1541,64 @@ public final class LinModuleResolver {
             // Unreadable file.
         }
         return 0;
+    }
+
+    private static int findMethodDeclarationLine(@NotNull Path file, @NotNull String receiverType, @NotNull String methodName) {
+        try {
+            List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+            boolean inMatchingDef = false;
+            int braceDepth = 0;
+            for (int i = 0; i < lines.size(); i++) {
+                String trimmed = lines.get(i).trim();
+                if (trimmed.startsWith("//")) {
+                    continue;
+                }
+                if (!inMatchingDef) {
+                    if (DEF_HEADER_PATTERN.matcher(trimmed).find() && containsWordBeforeBrace(trimmed, receiverType)) {
+                        inMatchingDef = true;
+                        braceDepth = countBraceDelta(trimmed);
+                    }
+                    continue;
+                }
+                if (braceDepth == 1) {
+                    Matcher m = DECL_LINE_PATTERN.matcher(trimmed);
+                    if (m.find() && methodName.equals(stripBackticks(m.group(1)))) {
+                        return i + 1;
+                    }
+                }
+                braceDepth += countBraceDelta(trimmed);
+                if (braceDepth <= 0) {
+                    inMatchingDef = false;
+                    braceDepth = 0;
+                }
+            }
+        } catch (IOException ignored) {
+            // Unreadable file.
+        }
+        return 0;
+    }
+
+    private static boolean containsWordBeforeBrace(@NotNull String line, @NotNull String word) {
+        int brace = line.indexOf('{');
+        String head = brace >= 0 ? line.substring(0, brace) : line;
+        int idx = 0;
+        while ((idx = head.indexOf(word, idx)) >= 0) {
+            boolean leftOk = idx == 0 || !Character.isJavaIdentifierPart(head.charAt(idx - 1));
+            int after = idx + word.length();
+            boolean rightOk = after >= head.length() || !Character.isJavaIdentifierPart(head.charAt(after));
+            if (leftOk && rightOk) {
+                return true;
+            }
+            idx = after;
+        }
+        return false;
+    }
+
+    private static @NotNull String stripBackticks(@NotNull String ident) {
+        if (ident.length() >= 2 && ident.startsWith("`") && ident.endsWith("`")) {
+            return ident.substring(1, ident.length() - 1);
+        }
+        return ident;
     }
 
     private static @NotNull List<Path> listLinFilesSorted(@NotNull Path dir, boolean excludeTests) {

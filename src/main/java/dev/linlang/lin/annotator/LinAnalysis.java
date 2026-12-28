@@ -103,6 +103,25 @@ public final class LinAnalysis {
     private record TopDecl(int start, int end, @NotNull String name, @NotNull String kind) {
     }
 
+    private enum BlockKind {
+        NORMAL,
+        STRUCT_LIT,
+        MATCH,
+        SELECT
+    }
+
+    private record BlockFrame(@NotNull BlockKind kind, int entryParenDepth, int entryBracketDepth) {
+    }
+
+    private record ExprLambdaScope(int braceDepth, int parenDepth, int bracketDepth, int arrowTokIdx) {
+    }
+
+    private record LambdaParam(@NotNull Tok tok, boolean mutable, int tokIdx, int varTokIdx) {
+    }
+
+    private record LambdaHeader(@NotNull List<LambdaParam> params, int arrowTokIdx) {
+    }
+
     private static final class Binding {
         final @NotNull String name;
         final int start;
@@ -174,7 +193,10 @@ public final class LinAnalysis {
         // Pass 2: collect semantic highlights, lexical scopes, private top decls, and usage sets
         Deque<Map<String, Binding>> scopes = new ArrayDeque<>();
         scopes.push(new HashMap<>());
+        Deque<ExprLambdaScope> exprLambdaScopes = new ArrayDeque<>();
         Map<String, Binding> pendingScopeBindings = new HashMap<>();
+        Map<Integer, List<LambdaParam>> pendingArrowParams = new HashMap<>();
+        Set<Integer> consumedLambdaVarIndices = new HashSet<>();
         int braceDepth = 0;
         int parenDepth = 0;
         int bracketDepth = 0;
@@ -188,9 +210,14 @@ public final class LinAnalysis {
         List<String> pendingAttrs = new ArrayList<>();
         boolean pendingPubOrInternal = false;
 
-        // Track brace frames that hold loop/param/struct info
-        Deque<Boolean> isStructLitStack = new ArrayDeque<>();
-        isStructLitStack.push(false);
+        // Track enclosing brace block kinds (normal, struct literal, match, select) and arm bodies
+        Deque<BlockFrame> blockFrames = new ArrayDeque<>();
+        blockFrames.push(new BlockFrame(BlockKind.NORMAL, 0, 0));
+        Deque<Boolean> inArmBodyStack = new ArrayDeque<>();
+        inArmBodyStack.push(false);
+        BlockKind pendingBlockKind = null;
+        int pendingBlockParenDepth = 0;
+        int pendingBlockBracketDepth = 0;
 
         for (int i = 0; i < tokens.size(); i++) {
             Tok t = tokens.get(i);
@@ -198,18 +225,103 @@ public final class LinAnalysis {
             Tok next = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
             Tok prev2 = i > 1 ? tokens.get(i - 2) : null;
 
+            // Pop expired expression-body lambda scopes before handling the current token
+            while (!exprLambdaScopes.isEmpty()) {
+                ExprLambdaScope topExpr = exprLambdaScopes.peek();
+                if (i <= topExpr.arrowTokIdx) {
+                    break;
+                }
+                boolean shouldPop = false;
+                if (braceDepth < topExpr.braceDepth || parenDepth < topExpr.parenDepth || bracketDepth < topExpr.bracketDepth) {
+                    shouldPop = true;
+                } else if (braceDepth == topExpr.braceDepth
+                        && parenDepth == topExpr.parenDepth
+                        && bracketDepth == topExpr.bracketDepth) {
+                    if (t.type == LinTokenTypes.COMMA
+                            || t.type == LinTokenTypes.SEMICOLON
+                            || t.type == LinTokenTypes.RPAREN
+                            || t.type == LinTokenTypes.RBRACKET
+                            || t.type == LinTokenTypes.RBRACE) {
+                        shouldPop = true;
+                    } else if (prev != null && hasNewlineBetween(source, prev.end, t.start)
+                            && !isLineContinuation(prev, t)) {
+                        shouldPop = true;
+                    }
+                }
+                if (!shouldPop) {
+                    break;
+                }
+                exprLambdaScopes.pop();
+                if (scopes.size() > 1) {
+                    scopes.pop();
+                }
+            }
+
+            // Reset match/select arm body tracking on arm boundaries
+            BlockFrame currentFrame = blockFrames.peek();
+            if ((currentFrame.kind == BlockKind.MATCH || currentFrame.kind == BlockKind.SELECT)
+                    && parenDepth == currentFrame.entryParenDepth
+                    && bracketDepth == currentFrame.entryBracketDepth) {
+                if (prev != null && (prev.type == LinTokenTypes.SEMICOLON
+                        || (hasNewlineBetween(source, prev.end, t.start) && !isLineContinuation(prev, t)))) {
+                    inArmBodyStack.pop();
+                    inArmBodyStack.push(false);
+                }
+            }
+
             // Collect usage outside imports
             if (!importTokIndices.contains(i) && t.type == LinTokenTypes.IDENTIFIER) {
                 if (next != null && (next.type == LinTokenTypes.DOT || (next.type == LinTokenTypes.OPERATOR && "?.".equals(next.text)))) {
                     usedPrefixes.add(t.text);
                 }
-                if (prev != null && prev.type == LinTokenTypes.DOT && next != null && next.type == LinTokenTypes.LPAREN) {
+                if (prev != null && prev.type == LinTokenTypes.DOT && isCallFollowing(tokens, i + 1)) {
                     calledMethods.add(t.text);
                 }
                 if (prev != null && prev.type == LinTokenTypes.OPERATOR && "?.".equals(prev.text)
-                        && next != null && next.type == LinTokenTypes.LPAREN) {
+                        && isCallFollowing(tokens, i + 1)) {
                     calledMethods.add(t.text);
                 }
+            }
+
+            // Activate parenthesized arrow lambda parameters when reaching its `=>`
+            if (isArrow(t)) {
+                List<LambdaParam> arrowParams = pendingArrowParams.remove(i);
+                if (arrowParams != null) {
+                    if (next != null && next.type == LinTokenTypes.LBRACE) {
+                        for (LambdaParam lp : arrowParams) {
+                            Binding b = new Binding(lp.tok.text, lp.tok.start, lp.tok.end, lp.mutable, true, false);
+                            pendingScopeBindings.put(lp.tok.text, b);
+                        }
+                    } else if (!arrowParams.isEmpty()) {
+                        Map<String, Binding> lambdaScope = new HashMap<>();
+                        for (LambdaParam lp : arrowParams) {
+                            Binding b = new Binding(lp.tok.text, lp.tok.start, lp.tok.end, lp.mutable, true, false);
+                            lambdaScope.put(lp.tok.text, b);
+                        }
+                        scopes.push(lambdaScope);
+                        exprLambdaScopes.push(new ExprLambdaScope(braceDepth, parenDepth, bracketDepth, i));
+                    }
+                } else if ((currentFrame.kind == BlockKind.MATCH || currentFrame.kind == BlockKind.SELECT)
+                        && parenDepth == currentFrame.entryParenDepth
+                        && bracketDepth == currentFrame.entryBracketDepth) {
+                    inArmBodyStack.pop();
+                    inArmBodyStack.push(true);
+                }
+                continue;
+            }
+
+            // Track `match` / `select` blocks so arm patterns are not confused with lambdas
+            if (isKeyword(t, "match")) {
+                pendingBlockKind = BlockKind.MATCH;
+                pendingBlockParenDepth = parenDepth;
+                pendingBlockBracketDepth = bracketDepth;
+                continue;
+            }
+            if (isKeyword(t, "select")) {
+                pendingBlockKind = BlockKind.SELECT;
+                pendingBlockParenDepth = parenDepth;
+                pendingBlockBracketDepth = bracketDepth;
+                continue;
             }
 
             // Attributes: `@Attr`, `@file:Attr`, `@mod.Attr`
@@ -245,6 +357,23 @@ public final class LinAnalysis {
 
             // Brace/paren/bracket tracking
             if (t.type == LinTokenTypes.LPAREN) {
+                if (!inFunHeader && !inFunParams && !inAsmHeader && !importTokIndices.contains(i)
+                        && (prev == null || !isCallOrPatternBeforeParen(prev))) {
+                    LambdaHeader parenLambda = tryParseParenLambdaHeader(tokens, i);
+                    if (parenLambda != null) {
+                        for (LambdaParam lp : parenLambda.params) {
+                            highlights.add(new HighlightSpan(
+                                    lp.tok.start, lp.tok.end,
+                                    lp.mutable ? HighlightKind.MUTABLE_VAR : HighlightKind.PARAMETER
+                            ));
+                            declNameTokIndices.add(lp.tokIdx);
+                            if (lp.varTokIdx >= 0) {
+                                consumedLambdaVarIndices.add(lp.varTokIdx);
+                            }
+                        }
+                        pendingArrowParams.put(parenLambda.arrowTokIdx, parenLambda.params);
+                    }
+                }
                 parenDepth++;
                 if (inFunHeader && !inFunParams && bracketDepth == 0) {
                     inFunParams = true;
@@ -276,15 +405,42 @@ public final class LinAnalysis {
                 continue;
             }
             if (t.type == LinTokenTypes.LBRACE) {
+                BlockKind nextBlockKind = BlockKind.NORMAL;
+                if (prev != null && prev.type == LinTokenTypes.DOT) {
+                    nextBlockKind = BlockKind.STRUCT_LIT;
+                } else if (pendingBlockKind != null
+                        && parenDepth == pendingBlockParenDepth
+                        && bracketDepth == pendingBlockBracketDepth) {
+                    nextBlockKind = pendingBlockKind;
+                    pendingBlockKind = null;
+                }
                 braceDepth++;
                 Map<String, Binding> newScope = new HashMap<>();
                 if (!pendingScopeBindings.isEmpty() && !importTokIndices.contains(i)) {
                     newScope.putAll(pendingScopeBindings);
                     pendingScopeBindings.clear();
                 }
+                // Trailing lambda / block lambda header: `{ [var] st => ... }` or `{ acc, x => ... }`
+                if (nextBlockKind == BlockKind.NORMAL && !importTokIndices.contains(i) && !inAsmHeader) {
+                    LambdaHeader blockLambda = tryParseBlockLambdaHeader(tokens, i);
+                    if (blockLambda != null) {
+                        for (LambdaParam lp : blockLambda.params) {
+                            Binding b = new Binding(lp.tok.text, lp.tok.start, lp.tok.end, lp.mutable, true, false);
+                            newScope.put(lp.tok.text, b);
+                            highlights.add(new HighlightSpan(
+                                    lp.tok.start, lp.tok.end,
+                                    lp.mutable ? HighlightKind.MUTABLE_VAR : HighlightKind.PARAMETER
+                            ));
+                            declNameTokIndices.add(lp.tokIdx);
+                            if (lp.varTokIdx >= 0) {
+                                consumedLambdaVarIndices.add(lp.varTokIdx);
+                            }
+                        }
+                    }
+                }
                 scopes.push(newScope);
-                boolean looksStructLit = prev != null && prev.type == LinTokenTypes.DOT;
-                isStructLitStack.push(looksStructLit);
+                blockFrames.push(new BlockFrame(nextBlockKind, parenDepth, bracketDepth));
+                inArmBodyStack.push(false);
                 pendingAttrs.clear();
                 pendingPubOrInternal = false;
                 inFunHeader = false;
@@ -294,8 +450,11 @@ public final class LinAnalysis {
                 if (scopes.size() > 1) {
                     scopes.pop();
                 }
-                if (isStructLitStack.size() > 1) {
-                    isStructLitStack.pop();
+                if (blockFrames.size() > 1) {
+                    blockFrames.pop();
+                }
+                if (inArmBodyStack.size() > 1) {
+                    inArmBodyStack.pop();
                 }
                 braceDepth = Math.max(0, braceDepth - 1);
                 pendingAttrs.clear();
@@ -417,6 +576,58 @@ public final class LinAnalysis {
                 continue;
             }
 
+            // Skip `var` keyword already consumed by a lambda parameter header
+            if (consumedLambdaVarIndices.contains(i)) {
+                continue;
+            }
+
+            // Single-parameter mutable unparenthesized arrow lambda: `var x => expr` or `var x => { ... }`
+            boolean inMatchOrSelectArmPattern = (currentFrame.kind == BlockKind.MATCH || currentFrame.kind == BlockKind.SELECT)
+                    && parenDepth == currentFrame.entryParenDepth
+                    && bracketDepth == currentFrame.entryBracketDepth
+                    && !inArmBodyStack.peek();
+            if (isKeyword(t, "var") && !inFunParams && !inAsmHeader && !importTokIndices.contains(i)
+                    && !inMatchOrSelectArmPattern
+                    && next != null && next.type == LinTokenTypes.IDENTIFIER
+                    && i + 2 < tokens.size() && isArrow(tokens.get(i + 2))) {
+                Binding b = new Binding(next.text, next.start, next.end, true, true, false);
+                highlights.add(new HighlightSpan(next.start, next.end, HighlightKind.MUTABLE_VAR));
+                declNameTokIndices.add(i + 1);
+                int arrowIdx = i + 2;
+                if (arrowIdx + 1 < tokens.size() && tokens.get(arrowIdx + 1).type == LinTokenTypes.LBRACE) {
+                    pendingScopeBindings.put(next.text, b);
+                } else {
+                    Map<String, Binding> lambdaScope = new HashMap<>();
+                    lambdaScope.put(next.text, b);
+                    scopes.push(lambdaScope);
+                    exprLambdaScopes.push(new ExprLambdaScope(braceDepth, parenDepth, bracketDepth, arrowIdx));
+                }
+                continue;
+            }
+
+            // Single-parameter immutable unparenthesized arrow lambda: `req => req.path` or `req => { ... }`
+            if (t.type == LinTokenTypes.IDENTIFIER && !inFunParams && !inAsmHeader
+                    && !importTokIndices.contains(i) && !declNameTokIndices.contains(i)
+                    && !inMatchOrSelectArmPattern
+                    && (prev == null || (prev.type != LinTokenTypes.DOT
+                    && !(prev.type == LinTokenTypes.OPERATOR && "?.".equals(prev.text))
+                    && !isKeyword(prev, "let") && !isKeyword(prev, "var")))
+                    && next != null && isArrow(next)) {
+                Binding b = new Binding(t.text, t.start, t.end, false, true, false);
+                highlights.add(new HighlightSpan(t.start, t.end, HighlightKind.PARAMETER));
+                declNameTokIndices.add(i);
+                int arrowIdx = i + 1;
+                if (arrowIdx + 1 < tokens.size() && tokens.get(arrowIdx + 1).type == LinTokenTypes.LBRACE) {
+                    pendingScopeBindings.put(t.text, b);
+                } else {
+                    Map<String, Binding> lambdaScope = new HashMap<>();
+                    lambdaScope.put(t.text, b);
+                    scopes.push(lambdaScope);
+                    exprLambdaScopes.push(new ExprLambdaScope(braceDepth, parenDepth, bracketDepth, arrowIdx));
+                }
+                continue;
+            }
+
             // Local variable declarations: `var x` / `let x`
             if ((isKeyword(t, "var") || isKeyword(t, "let")) && !inFunParams && !inAsmHeader
                     && next != null && next.type == LinTokenTypes.IDENTIFIER) {
@@ -457,7 +668,7 @@ public final class LinAnalysis {
                 }
             }
 
-            // Dot-preceded tokens: `.Variant`, `.Variant(...)`, `.method(`, `.field`
+            // Dot-preceded tokens: `.Variant`, `.Variant(...)`, `.method(`, `.method[T] { ... }`, `.field`
             if (prev != null && prev.type == LinTokenTypes.DOT && t.type == LinTokenTypes.IDENTIFIER
                     && !importTokIndices.contains(i) && !inAsmHeader) {
                 boolean precededByExpr = prev2 != null && isExprEnd(prev2);
@@ -465,7 +676,7 @@ public final class LinAnalysis {
                     highlights.add(new HighlightSpan(t.start, t.end, HighlightKind.ENUM_VARIANT));
                     continue;
                 }
-                if (next != null && next.type == LinTokenTypes.LPAREN) {
+                if (isCallFollowing(tokens, i + 1)) {
                     highlights.add(new HighlightSpan(t.start, t.end, HighlightKind.FUNCTION_CALL));
                     continue;
                 }
@@ -475,10 +686,10 @@ public final class LinAnalysis {
                 }
             }
 
-            // Optional chain method call `?.method(` or field `?.field`
+            // Optional chain method call `?.method(` / `?.method[T] { ... }` or field `?.field`
             if (prev != null && prev.type == LinTokenTypes.OPERATOR && "?.".equals(prev.text)
                     && t.type == LinTokenTypes.IDENTIFIER && !importTokIndices.contains(i)) {
-                if (next != null && next.type == LinTokenTypes.LPAREN) {
+                if (isCallFollowing(tokens, i + 1)) {
                     highlights.add(new HighlightSpan(t.start, t.end, HighlightKind.FUNCTION_CALL));
                 } else {
                     highlights.add(new HighlightSpan(t.start, t.end, HighlightKind.FIELD));
@@ -494,15 +705,15 @@ public final class LinAnalysis {
                 }
 
                 // Skip struct-literal field key: `.{ field: val; field2: val2 }`
-                if (isStructLitStack.peek() && next != null && next.type == LinTokenTypes.COLON
+                if (currentFrame.kind == BlockKind.STRUCT_LIT && next != null && next.type == LinTokenTypes.COLON
                         && (prev == null || prev.type == LinTokenTypes.LBRACE || prev.type == LinTokenTypes.SEMICOLON
                         || prev.type == LinTokenTypes.COMMA || hasNewlineBetween(source, prev.end, t.start))) {
                     highlights.add(new HighlightSpan(t.start, t.end, HighlightKind.FIELD));
                     continue;
                 }
 
-                // Direct call: `Foo(` (when not preceded by declaration keywords)
-                if (next != null && next.type == LinTokenTypes.LPAREN
+                // Direct call: `Foo(` or `Foo[T](` or `Foo[T] { st => ... }` (when not preceded by declaration keywords)
+                if (isCallFollowing(tokens, i + 1)
                         && (prev == null || !isDeclKeyword(prev))
                         && (prev == null || prev.type != LinTokenTypes.AT)) {
                     highlights.add(new HighlightSpan(t.start, t.end, HighlightKind.FUNCTION_CALL));
@@ -932,5 +1143,245 @@ public final class LinAnalysis {
     private static @NotNull String lastSegment(@NotNull String modPath) {
         int dot = modPath.lastIndexOf('.');
         return dot >= 0 ? modPath.substring(dot + 1) : modPath;
+    }
+
+    private static boolean isArrow(@Nullable Tok t) {
+        return t != null && t.type == LinTokenTypes.OPERATOR && "=>".equals(t.text);
+    }
+
+    private static boolean isCallOrPatternBeforeParen(@NotNull Tok prev) {
+        return prev.type == LinTokenTypes.IDENTIFIER
+                || prev.type == LinTokenTypes.BUILTIN_TYPE
+                || prev.type == LinTokenTypes.SELF_TYPE
+                || prev.type == LinTokenTypes.RBRACKET;
+    }
+
+    private static boolean isLineContinuation(@NotNull Tok prev, @NotNull Tok next) {
+        if (prev.type == LinTokenTypes.DOT
+                || prev.type == LinTokenTypes.LPAREN
+                || prev.type == LinTokenTypes.LBRACKET
+                || prev.type == LinTokenTypes.LBRACE) {
+            return true;
+        }
+        if (prev.type == LinTokenTypes.OPERATOR && !"?".equals(prev.text)) {
+            return true;
+        }
+        if (next.type == LinTokenTypes.DOT) {
+            return true;
+        }
+        return next.type == LinTokenTypes.OPERATOR && ("?.".equals(next.text) || "??".equals(next.text));
+    }
+
+    private static boolean isCallFollowing(@NotNull List<Tok> tokens, int nextIdx) {
+        if (nextIdx >= tokens.size()) {
+            return false;
+        }
+        Tok next = tokens.get(nextIdx);
+        if (next.type == LinTokenTypes.LPAREN) {
+            return true;
+        }
+        if (next.type == LinTokenTypes.LBRACE) {
+            return tryParseBlockLambdaHeader(tokens, nextIdx) != null;
+        }
+        if (next.type == LinTokenTypes.LBRACKET) {
+            int depth = 1;
+            int p = nextIdx + 1;
+            while (p < tokens.size() && depth > 0) {
+                IElementType type = tokens.get(p).type;
+                if (type == LinTokenTypes.LBRACKET) {
+                    depth++;
+                } else if (type == LinTokenTypes.RBRACKET) {
+                    depth--;
+                }
+                p++;
+            }
+            if (depth == 0 && p < tokens.size()) {
+                Tok after = tokens.get(p);
+                if (after.type == LinTokenTypes.LPAREN) {
+                    return true;
+                }
+                if (after.type == LinTokenTypes.LBRACE) {
+                    return tryParseBlockLambdaHeader(tokens, p) != null;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Parses a trailing-lambda header immediately following {@code LBRACE}:
+     * {@code { => ... }}, {@code { [var] x => ... }}, or {@code { [var] a [: T], [var] b [: U] => ... }}.
+     */
+    private static @Nullable LambdaHeader tryParseBlockLambdaHeader(@NotNull List<Tok> tokens, int lbraceIdx) {
+        int p = lbraceIdx + 1;
+        if (p >= tokens.size()) {
+            return null;
+        }
+        if (isArrow(tokens.get(p))) {
+            return new LambdaHeader(List.of(), p);
+        }
+        List<LambdaParam> params = new ArrayList<>();
+        while (p < tokens.size()) {
+            boolean mutable = false;
+            int varIdx = -1;
+            if (isKeyword(tokens.get(p), "var")) {
+                mutable = true;
+                varIdx = p;
+                p++;
+                if (p >= tokens.size()) {
+                    return null;
+                }
+            }
+            Tok nameTok = tokens.get(p);
+            if (nameTok.type != LinTokenTypes.IDENTIFIER) {
+                return null;
+            }
+            params.add(new LambdaParam(nameTok, mutable, p, varIdx));
+            p++;
+            if (p < tokens.size() && tokens.get(p).type == LinTokenTypes.COLON) {
+                p = skipParamType(tokens, p + 1, false);
+                if (p < 0 || p >= tokens.size()) {
+                    return null;
+                }
+            }
+            if (p >= tokens.size()) {
+                return null;
+            }
+            Tok sep = tokens.get(p);
+            if (isArrow(sep)) {
+                return new LambdaHeader(params, p);
+            }
+            if (sep.type == LinTokenTypes.COMMA) {
+                p++;
+                continue;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /**
+     * Parses a parenthesized arrow-lambda parameter list {@code (a, var b: T) => ...}
+     * starting at {@code lparenIdx}, returning {@code null} unless immediately followed by {@code =>}.
+     */
+    private static @Nullable LambdaHeader tryParseParenLambdaHeader(@NotNull List<Tok> tokens, int lparenIdx) {
+        int p = lparenIdx + 1;
+        if (p >= tokens.size()) {
+            return null;
+        }
+        List<LambdaParam> params = new ArrayList<>();
+        if (tokens.get(p).type == LinTokenTypes.RPAREN) {
+            int arrowIdx = p + 1;
+            return arrowIdx < tokens.size() && isArrow(tokens.get(arrowIdx))
+                    ? new LambdaHeader(List.of(), arrowIdx)
+                    : null;
+        }
+        while (p < tokens.size()) {
+            boolean mutable = false;
+            int varIdx = -1;
+            if (isKeyword(tokens.get(p), "var")) {
+                mutable = true;
+                varIdx = p;
+                p++;
+                if (p >= tokens.size()) {
+                    return null;
+                }
+            }
+            Tok nameTok = tokens.get(p);
+            if (nameTok.type != LinTokenTypes.IDENTIFIER) {
+                return null;
+            }
+            params.add(new LambdaParam(nameTok, mutable, p, varIdx));
+            p++;
+            if (p < tokens.size() && tokens.get(p).type == LinTokenTypes.COLON) {
+                p = skipParamType(tokens, p + 1, true);
+                if (p < 0 || p >= tokens.size()) {
+                    return null;
+                }
+            }
+            if (p >= tokens.size()) {
+                return null;
+            }
+            Tok sep = tokens.get(p);
+            if (sep.type == LinTokenTypes.RPAREN) {
+                int arrowIdx = p + 1;
+                return arrowIdx < tokens.size() && isArrow(tokens.get(arrowIdx))
+                        ? new LambdaHeader(params, arrowIdx)
+                        : null;
+            }
+            if (sep.type == LinTokenTypes.COMMA) {
+                p++;
+                if (p < tokens.size() && tokens.get(p).type == LinTokenTypes.RPAREN) {
+                    int arrowIdx = p + 1;
+                    return arrowIdx < tokens.size() && isArrow(tokens.get(arrowIdx))
+                            ? new LambdaHeader(params, arrowIdx)
+                            : null;
+                }
+                continue;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /**
+     * Advances past a type annotation inside a lambda parameter list, returning the index of the
+     * terminating {@code ,}, {@code =>} (when {@code inParens} is false), or {@code )} (when {@code inParens} is true),
+     * or {@code -1} if invalid tokens are encountered.
+     */
+    private static int skipParamType(@NotNull List<Tok> tokens, int startIdx, boolean inParens) {
+        int p = startIdx;
+        int paren = 0;
+        int bracket = 0;
+        int brace = 0;
+        int consumed = 0;
+        while (p < tokens.size()) {
+            Tok t = tokens.get(p);
+            if (paren == 0 && bracket == 0 && brace == 0) {
+                if (t.type == LinTokenTypes.COMMA) {
+                    return consumed > 0 ? p : -1;
+                }
+                if (inParens && t.type == LinTokenTypes.RPAREN) {
+                    return consumed > 0 ? p : -1;
+                }
+                if (!inParens && isArrow(t)) {
+                    return consumed > 0 ? p : -1;
+                }
+                if (t.type == LinTokenTypes.SEMICOLON
+                        || t.type == LinTokenTypes.RBRACE
+                        || (t.type == LinTokenTypes.OPERATOR && "=".equals(t.text))) {
+                    return -1;
+                }
+                if (t.type == LinTokenTypes.KEYWORD
+                        && !"fun".equals(t.text) && !"struct".equals(t.text) && !"fixed".equals(t.text)) {
+                    return -1;
+                }
+            }
+            if (t.type == LinTokenTypes.LPAREN) {
+                paren++;
+            } else if (t.type == LinTokenTypes.RPAREN) {
+                if (paren == 0) {
+                    return -1;
+                }
+                paren--;
+            } else if (t.type == LinTokenTypes.LBRACKET) {
+                bracket++;
+            } else if (t.type == LinTokenTypes.RBRACKET) {
+                if (bracket == 0) {
+                    return -1;
+                }
+                bracket--;
+            } else if (t.type == LinTokenTypes.LBRACE) {
+                brace++;
+            } else if (t.type == LinTokenTypes.RBRACE) {
+                if (brace == 0) {
+                    return -1;
+                }
+                brace--;
+            }
+            consumed++;
+            p++;
+        }
+        return -1;
     }
 }

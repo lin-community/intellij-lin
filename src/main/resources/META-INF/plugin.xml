@@ -12,20 +12,37 @@
                   fieldName="INSTANCE"
                   language="Lin"
                   extensions="lin"/>
+        <fileType name="Lin Spec"
+                  implementationClass="dev.linlang.lin.spec.LinSpecFileType"
+                  fieldName="INSTANCE"
+                  language="LinSpec"
+                  extensions="lins"/>
         <lang.parserDefinition language="Lin"
                                implementationClass="dev.linlang.lin.psi.LinParserDefinition"/>
+        <lang.parserDefinition language="LinSpec"
+                               implementationClass="dev.linlang.lin.spec.LinSpecParserDefinition"/>
         <lang.syntaxHighlighterFactory language="Lin"
                                        implementationClass="dev.linlang.lin.highlight.LinSyntaxHighlighterFactory"/>
+        <lang.syntaxHighlighterFactory language="LinSpec"
+                                       implementationClass="dev.linlang.lin.spec.LinSpecSyntaxHighlighterFactory"/>
         <colorSettingsPage implementation="dev.linlang.lin.highlight.LinColorSettingsPage"/>
         <additionalTextAttributes scheme="Default" file="colorSchemes/LinDefault.xml"/>
         <additionalTextAttributes scheme="Darcula" file="colorSchemes/LinDarcula.xml"/>
         <lang.braceMatcher language="Lin"
                            implementationClass="dev.linlang.lin.editor.LinBraceMatcher"/>
+        <lang.braceMatcher language="LinSpec"
+                           implementationClass="dev.linlang.lin.editor.LinBraceMatcher"/>
         <lang.commenter language="Lin"
+                        implementationClass="dev.linlang.lin.editor.LinCommenter"/>
+        <lang.commenter language="LinSpec"
                         implementationClass="dev.linlang.lin.editor.LinCommenter"/>
         <lang.quoteHandler language="Lin"
                            implementationClass="dev.linlang.lin.editor.LinQuoteHandler"/>
+        <lang.quoteHandler language="LinSpec"
+                           implementationClass="dev.linlang.lin.editor.LinQuoteHandler"/>
         <lang.foldingBuilder language="Lin"
+                             implementationClass="dev.linlang.lin.editor.LinFoldingBuilder"/>
+        <lang.foldingBuilder language="LinSpec"
                              implementationClass="dev.linlang.lin.editor.LinFoldingBuilder"/>
 
         <annotator language="Lin"
@@ -35,6 +52,8 @@
         <gotoDeclarationHandler implementation="dev.linlang.lin.navigation.LinGotoDeclarationHandler"/>
 
         <runLineMarkerContributor language="Lin"
+                                  implementationClass="dev.linlang.lin.run.LinRunLineMarkerContributor"/>
+        <runLineMarkerContributor language="LinSpec"
                                   implementationClass="dev.linlang.lin.run.LinRunLineMarkerContributor"/>
 
         <defaultLiveTemplates file="/liveTemplates/Lin.xml"/>
@@ -62,5 +81,8 @@
         <languageMapping language="Lin"
                          serverId="linLsp"
                          languageId="lin"/>
+        <languageMapping language="LinSpec"
+                         serverId="linLsp"
+                         languageId="lins"/>
     </extensions>
 </idea-plugin>

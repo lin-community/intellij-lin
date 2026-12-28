@@ -19,6 +19,7 @@ import com.redhat.devtools.lsp4ij.ServerStatus;
 import dev.linlang.lin.LinExecutable;
 import dev.linlang.lin.lexer.LinTokenTypes;
 import dev.linlang.lin.psi.LinFile;
+import dev.linlang.lin.spec.LinSpecFile;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -47,6 +48,9 @@ public final class LinGotoDeclarationHandler implements GotoDeclarationHandler, 
             return null;
         }
         PsiFile file = sourceElement.getContainingFile();
+        if (file instanceof LinSpecFile) {
+            return handleSpecTarget(sourceElement, file);
+        }
         if (!(file instanceof LinFile)) {
             return null;
         }
@@ -108,6 +112,66 @@ public final class LinGotoDeclarationHandler implements GotoDeclarationHandler, 
         }
 
         return null;
+    }
+
+    private PsiElement @Nullable [] handleSpecTarget(@NotNull PsiElement sourceElement, @NotNull PsiFile file) {
+        Project project = file.getProject();
+        if (isLspStarted(project)) {
+            return null;
+        }
+        VirtualFile vf = file.getVirtualFile();
+        if (vf == null || !vf.isInLocalFileSystem()) {
+            return null;
+        }
+        ASTNode node = sourceElement.getNode();
+        if (node == null || node.getElementType() != LinTokenTypes.IDENTIFIER) {
+            return null;
+        }
+        String symbol = sourceElement.getText();
+        if (symbol == null || symbol.isEmpty()) {
+            return null;
+        }
+        PsiElement prev = PsiTreeUtil.prevVisibleLeaf(sourceElement);
+        if (prev == null) {
+            return null;
+        }
+        Path currentPath = Paths.get(vf.getPath());
+        IElementType prevType = prev.getNode().getElementType();
+        if (prevType == LinTokenTypes.KEYWORD && isSpecNavigableDeclKeyword(prev.getText())) {
+            LinModuleResolver.ResolvedTarget found = LinModuleResolver.findSiblingLinDeclaration(currentPath, symbol, null);
+            if (found != null) {
+                PsiElement target = toPsiElement(project, found);
+                if (target != null) {
+                    return new PsiElement[]{target};
+                }
+            }
+            return null;
+        }
+        // Handle `fun Type.Method(...)` when clicking `Method`
+        if (prevType == LinTokenTypes.DOT) {
+            PsiElement receiver = PsiTreeUtil.prevVisibleLeaf(prev);
+            if (receiver != null && receiver.getNode().getElementType() == LinTokenTypes.IDENTIFIER) {
+                PsiElement maybeFun = PsiTreeUtil.prevVisibleLeaf(receiver);
+                if (maybeFun != null
+                        && maybeFun.getNode().getElementType() == LinTokenTypes.KEYWORD
+                        && "fun".equals(maybeFun.getText())) {
+                    LinModuleResolver.ResolvedTarget found = LinModuleResolver.findSiblingLinDeclaration(
+                            currentPath, symbol, receiver.getText()
+                    );
+                    if (found != null) {
+                        PsiElement target = toPsiElement(project, found);
+                        if (target != null) {
+                            return new PsiElement[]{target};
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isSpecNavigableDeclKeyword(@Nullable String text) {
+        return "fun".equals(text) || "struct".equals(text) || "enum".equals(text) || "trait".equals(text);
     }
 
     private PsiElement @Nullable [] handleImportTarget(

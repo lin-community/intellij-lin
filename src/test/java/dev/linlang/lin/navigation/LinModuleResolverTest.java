@@ -243,4 +243,219 @@ public final class LinModuleResolverTest {
         assertTrue(methods.contains("Helper"));
         assertEquals(2, methods.size());
     }
+
+    @Test
+    public void resolves0220GlobalPackageCacheAndLegacyLayouts() throws IOException {
+        Path ws = tmp.newFolder("cache022-ws").toPath();
+        Path pkg = Files.createDirectories(ws.resolve("app"));
+        Path linHome = tmp.newFolder("lin-home").toPath();
+        Path userHome = tmp.newFolder("user-home").toPath();
+
+        // 1. 0.22.0 $LIN_HOME/cache/pkg/<host>/<owner>/<repo>/<rev>/lin.toml matching locked git + rev
+        Path ghOld = Files.createDirectories(linHome.resolve("cache/pkg/github.com/acme/http/0000000000000000000000000000000000000001"));
+        Path ghLocked = Files.createDirectories(linHome.resolve("cache/pkg/github.com/acme/http/abcdef1234567890abcdef1234567890abcdef12"));
+        Files.writeString(ghOld.resolve("lin.toml"), "[package]\nname=\"http\"\n");
+        Path ghLockedToml = Files.writeString(ghLocked.resolve("lin.toml"), "[package]\nname=\"http\"\n");
+
+        // 2. Host scan fallback in $LIN_HOME/cache/pkg/<host>/<owner>/<repo>/<rev>/lin.toml without git URL
+        Path glDir = Files.createDirectories(linHome.resolve("cache/pkg/gitlab.example.com/acme/rpc/deadbeef00000000000000000000000000000001"));
+        Path glToml = Files.writeString(glDir.resolve("lin.toml"), "[package]\nname=\"rpc\"\n");
+
+        // 3. 3-level under ~/.lin/cache/pkg/<host>/<owner>/<name>/<rev>/lin.toml
+        Path homeThree = Files.createDirectories(userHome.resolve(".lin/cache/pkg/github.com/acme/cache3/1111222233334444555566667777888899990000"));
+        Path homeThreeToml = Files.writeString(homeThree.resolve("lin.toml"), "[package]\nname=\"cache3\"\n");
+
+        // 4. Legacy 2-level under ~/.lin/cache/pkg/<owner>/<name>/<ver>/lin.toml
+        Path homeTwo = Files.createDirectories(userHome.resolve(".lin/cache/pkg/acme/legacy2/0.4.2"));
+        Path homeTwoToml = Files.writeString(homeTwo.resolve("lin.toml"), "[package]\nname=\"legacy2\"\n");
+
+        // 5. Toolchain sysroot parent cache: <tcHome>/toolchains/0.22.0/bin/lin -> <tcHome>/cache/pkg/...
+        Path tcHome = tmp.newFolder("tc-home").toPath();
+        Path tcSysroot = Files.createDirectories(tcHome.resolve("toolchains/0.22.0"));
+        Files.createDirectories(tcSysroot.resolve("std"));
+        Path tcBinDir = Files.createDirectories(tcSysroot.resolve("bin"));
+        Path tcExe = Files.writeString(tcBinDir.resolve("lin"), "");
+        Path tcPkg = Files.createDirectories(tcHome.resolve("cache/pkg/github.com/acme/fromtc/cafebabe00000000000000000000000000000001"));
+        Path tcPkgToml = Files.writeString(tcPkg.resolve("lin.toml"), "[package]\nname=\"fromtc\"\n");
+
+        // 6. Legacy .lin/deps/<name>/lin.toml (single-segment alias layout)
+        Path legacyLocal = Files.createDirectories(pkg.resolve(".lin/deps/flatdep"));
+        Path legacyLocalToml = Files.writeString(legacyLocal.resolve("lin.toml"), "[package]\nname=\"flatdep\"\n");
+
+        Path lock = Files.writeString(pkg.resolve("lin.lock"), """
+                [[package]]
+                name = "http"
+                pkg = "acme/http"
+                version = "0.5.0"
+                git = "https://github.com/acme/http.git"
+                rev = "abcdef1234567890abcdef1234567890abcdef12"
+                """, StandardCharsets.UTF_8);
+
+        var r1 = LinModuleResolver.resolveDependency(pkg, null, "acme/http", null, linHome.toString(), userHome.toString());
+        assertNotNull(r1);
+        assertEquals(ghLockedToml.normalize(), r1.path().normalize());
+
+        // Clicking rev/git/pkg in 0.22.0 lin.lock also resolves into global cache
+        var rLock = LinModuleResolver.resolveConfigTarget(lock, 5, 10, null, linHome.toString(), userHome.toString());
+        assertNotNull(rLock);
+        assertEquals(ghLockedToml.normalize(), rLock.path().normalize());
+
+        var r2 = LinModuleResolver.resolveDependency(pkg, null, "acme/rpc", null, linHome.toString(), userHome.toString());
+        assertNotNull(r2);
+        assertEquals(glToml.normalize(), r2.path().normalize());
+
+        var r3 = LinModuleResolver.resolveDependency(pkg, null, "acme/cache3", null, linHome.toString(), userHome.toString());
+        assertNotNull(r3);
+        assertEquals(homeThreeToml.normalize(), r3.path().normalize());
+
+        var r4 = LinModuleResolver.resolveDependency(pkg, null, "acme/legacy2", null, linHome.toString(), userHome.toString());
+        assertNotNull(r4);
+        assertEquals(homeTwoToml.normalize(), r4.path().normalize());
+
+        var r5 = LinModuleResolver.resolveDependency(pkg, null, "acme/fromtc", tcExe.toString(), null, null);
+        assertNotNull(r5);
+        assertEquals(tcPkgToml.toRealPath(), r5.path().toRealPath());
+
+        var r6 = LinModuleResolver.resolveDependency(pkg, null, "acme/flatdep", null, linHome.toString(), userHome.toString());
+        assertNotNull(r6);
+        assertEquals(legacyLocalToml.normalize(), r6.path().normalize());
+    }
+
+    @Test
+    public void resolvesNew0220TomlSections() throws IOException {
+        Path ws = tmp.newFolder("sec022-ws").toPath();
+        Path pkg = Files.createDirectories(ws.resolve("app"));
+        Path linHome = tmp.newFolder("sec-lin-home").toPath();
+
+        Path devDep = Files.createDirectories(ws.resolve("dev-helper"));
+        Path devDepToml = Files.writeString(devDep.resolve("lin.toml"), "[package]\nname=\"dev-helper\"\n");
+
+        Path tlsDep = Files.createDirectories(linHome.resolve("cache/pkg/github.com/acme/tls/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        Path tlsDepToml = Files.writeString(tlsDep.resolve("lin.toml"), "[package]\nname=\"tls\"\n");
+
+        Path localReg = Files.createDirectories(ws.resolve("local-registry"));
+
+        Path toml = Files.writeString(pkg.resolve("lin.toml"), """
+                [package]
+                name = "app"
+                entry = "src"
+
+                [dependencies]
+                tls = { pkg = "acme/tls", version = ">=0.1.0" }
+
+                [dev-dependencies]
+                dev_helper = { path = "../dev-helper" }
+
+                [features]
+                default = ["extra", "dep:tls"]
+                extra = ["tls/alpn"]
+
+                [audit]
+                deny_unsafe_deps = ["tls"]
+                allow_extern = ["dev_helper"]
+                check_no_alloc = true
+                fail_on = "warn"
+
+                [registries]
+                corp = "https://git.corp.example/lin-packages.git"
+                local = "../local-registry"
+
+                [registries.private]
+                index = "git@github.com:acme/private-index.git"
+                path = "../local-registry"
+                """, StandardCharsets.UTF_8);
+
+        // [dev-dependencies] -> line 8
+        var devTarget = LinModuleResolver.resolveConfigTarget(toml, 8, 12, null, linHome.toString(), null);
+        assertNotNull(devTarget);
+        assertEquals(devDepToml.normalize(), devTarget.path().normalize());
+
+        // [features] -> line 11: "extra" jumps to feature definition line 13 (1-based)
+        var featRef = LinModuleResolver.resolveConfigTarget(toml, 11, 13, null, linHome.toString(), null);
+        assertNotNull(featRef);
+        assertEquals(toml.normalize(), featRef.path().normalize());
+        assertEquals(13, featRef.line());
+
+        // [features] -> line 11: "dep:tls" resolves global cache dependency
+        var featDep = LinModuleResolver.resolveConfigTarget(toml, 11, 24, null, linHome.toString(), null);
+        assertNotNull(featDep);
+        assertEquals(tlsDepToml.normalize(), featDep.path().normalize());
+
+        // [features] -> line 12: "tls/alpn" resolves global cache dependency
+        var featSlash = LinModuleResolver.resolveConfigTarget(toml, 12, 12, null, linHome.toString(), null);
+        assertNotNull(featSlash);
+        assertEquals(tlsDepToml.normalize(), featSlash.path().normalize());
+
+        // [audit] -> line 15: deny_unsafe_deps = ["tls"]
+        var auditDeny = LinModuleResolver.resolveConfigTarget(toml, 15, 22, null, linHome.toString(), null);
+        assertNotNull(auditDeny);
+        assertEquals(tlsDepToml.normalize(), auditDeny.path().normalize());
+
+        // [audit] -> line 16: allow_extern = ["dev_helper"]
+        var auditAllow = LinModuleResolver.resolveConfigTarget(toml, 16, 20, null, linHome.toString(), null);
+        assertNotNull(auditAllow);
+        assertEquals(devDepToml.normalize(), auditAllow.path().normalize());
+
+        // [audit] -> lines 17-18: scalar config options cleanly return null
+        assertNull(LinModuleResolver.resolveConfigTarget(toml, 17, 10, null, linHome.toString(), null));
+        assertNull(LinModuleResolver.resolveConfigTarget(toml, 18, 12, null, linHome.toString(), null));
+
+        // [registries] -> remote URL returns null, local path resolves
+        assertNull(LinModuleResolver.resolveConfigTarget(toml, 21, 15, null, linHome.toString(), null));
+        var regLocal = LinModuleResolver.resolveConfigTarget(toml, 22, 12, null, linHome.toString(), null);
+        assertNotNull(regLocal);
+        assertEquals(localReg.normalize(), regLocal.path().normalize());
+
+        // [registries.private] -> remote ssh returns null, local path resolves
+        assertNull(LinModuleResolver.resolveConfigTarget(toml, 25, 15, null, linHome.toString(), null));
+        var regPrivLocal = LinModuleResolver.resolveConfigTarget(toml, 26, 12, null, linHome.toString(), null);
+        assertNotNull(regPrivLocal);
+        assertEquals(localReg.normalize(), regPrivLocal.path().normalize());
+    }
+
+    @Test
+    public void resolvesSiblingLinDeclarationFromSpecFile() throws IOException {
+        Path dir = tmp.newFolder("spec-nav").toPath();
+        Path specFile = Files.writeString(dir.resolve("pricing.lins"), "spec module .\n");
+        Path implFile = Files.writeString(dir.resolve("pricing.lin"), """
+                pub enum PricingError {
+                    Invalid
+                }
+                pub struct Order {
+                    pub total: I64
+                }
+                pub trait Discount {
+                    fun Rate(self) -> I64
+                }
+                def Order {
+                    pub fun Total(self) -> I64 { self.total }
+                }
+                pub fun CalcPayable(o: Order) -> I64 { o.Total() }
+                """, StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("pricing_test.lin"), "fun TestOnly() {}\n", StandardCharsets.UTF_8);
+
+        var enumTarget = LinModuleResolver.findSiblingLinDeclaration(specFile, "PricingError", null);
+        assertNotNull(enumTarget);
+        assertEquals(implFile.normalize(), enumTarget.path().normalize());
+        assertEquals(1, enumTarget.line());
+
+        var structTarget = LinModuleResolver.findSiblingLinDeclaration(specFile, "Order", null);
+        assertNotNull(structTarget);
+        assertEquals(4, structTarget.line());
+
+        var traitTarget = LinModuleResolver.findSiblingLinDeclaration(specFile, "Discount", null);
+        assertNotNull(traitTarget);
+        assertEquals(7, traitTarget.line());
+
+        var methodTarget = LinModuleResolver.findSiblingLinDeclaration(specFile, "Total", "Order");
+        assertNotNull(methodTarget);
+        assertEquals(11, methodTarget.line());
+
+        var funTarget = LinModuleResolver.findSiblingLinDeclaration(specFile, "CalcPayable", null);
+        assertNotNull(funTarget);
+        assertEquals(13, funTarget.line());
+
+        // *_test.lin is skipped
+        assertNull(LinModuleResolver.findSiblingLinDeclaration(specFile, "TestOnly", null));
+    }
 }
